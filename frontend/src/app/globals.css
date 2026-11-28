@@ -1,0 +1,121 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+  --font-display: var(--font-display);
+}
+
+@keyframes vr-zoom-in {
+  0% {
+    transform: scale(0.97) translateY(4px);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1.06) translateY(-4px);
+    opacity: 1;
+  }
+}
+
+@keyframes vr-pan-drift {
+  0% {
+    transform: scale(1.02) translate(-10px, 5px);
+  }
+  50% {
+    transform: scale(1.06) translate(0px, -6px);
+  }
+  100% {
+    transform: scale(1.03) translate(10px, 4px);
+  }
+}
+
+@keyframes vr-pop-in {
+  0% {
+    transform: scale(0.86);
+    opacity: 0;
+  }
+  18% {
+    transform: scale(1.03);
+    opacity: 1;
+  }
+  28% {
+    transform: scale(1);
+  }
+  100% {
+    transform: scale(1.04);
+    opacity: 1;
+  }
+}
+
+@keyframes vr-draw-reveal {
+  0% {
+    clip-path: inset(0 100% 0 0);
+    transform: scale(0.98);
+  }
+  24% {
+    clip-path: inset(0 0% 0 0);
+    transform: scale(1);
+  }
+  100% {
+    clip-path: inset(0 0% 0 0);
+    transform: scale(1.05);
+  }
+}
+
+.anim-zoom-in {
+  animation: vr-zoom-in var(--scene-dur, 6s) cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.anim-pan-drift {
+  animation: vr-pan-drift var(--scene-dur, 6s) ease-in-out forwards;
+}
+.anim-pop-in {
+  animation: vr-pop-in var(--scene-dur, 6s) cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.anim-draw-reveal {
+  animation: vr-draw-reveal var(--scene-dur, 6s) cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.anim-paused {
+  animation-play-state: paused !important;
+}
+
+/* Filmstrip sprocket pattern along the rail edges */
+.film-sprockets {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.14) 1.5px, transparent 1.5px);
+  background-size: 100% 18px;
+  background-position: center;
+}
+
+/* Custom thin transport range slider */
+input[type="range"].vr-scrubber {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+input[type="range"].vr-scrubber::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+}
+input[type="range"].vr-scrubber::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  background: #ffffff;
+  margin-top: -4px;
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.5);
+}
+
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+}

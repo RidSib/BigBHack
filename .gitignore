@@ -1,0 +1,65 @@
+# Security & Secrets (NEVER commit!)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.jks
+*secret*
+*credentials*
+*api-key*
+*.token
+.secrets/
+
+# Large Media: Music, Audio & Video
+backend/assets/music/
+*.mp3
+*.wav
+*.flac
+*.ogg
+*.m4a
+*.aac
+*.pcm
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.webm
+
+# Generated Runtime Data & Scratch Outputs
+backend/data/
+generated/
+renders/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+dist/
+build/
+.vercel/
+npm-debug.log*
+yarn-error.log*
+tsconfig.tsbuildinfo
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
