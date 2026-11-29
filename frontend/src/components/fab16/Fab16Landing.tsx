@@ -163,6 +163,9 @@ export default function Fab16Landing({ initialBrands }: Fab16LandingProps) {
             <a href="#workspaces" className="hover:text-white transition">
               Brands
             </a>
+            <Link href="/analytics" className="hover:text-white transition">
+              Analytics
+            </Link>
             <Link href="/new" className="hover:text-white transition">
               New Brand
             </Link>

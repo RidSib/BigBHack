@@ -423,7 +423,8 @@ async def dispatch_vectorreel_tool(name: str, args: dict[str, Any]) -> Any:
             reel.mp4_url = None
             save_reel(reel)
         updated = await export_reel_mp4_task(args["reel_id"])
-        assert updated is not None
+        if updated is None:
+            raise ValueError(f"Reel '{args['reel_id']}' not found after export")
         return {
             "reel_id": updated.id,
             "mp4_url": updated.mp4_url,

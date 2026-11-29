@@ -386,25 +386,42 @@ export const THEMES: Record<ThemeId, ThemeSpec> = {
 
 export function mediaUrl(path: string | null | undefined): string | null {
   if (!path) return null;
-  if (path.startsWith("http")) return path;
+  if (path.startsWith("http")) return safeHttpUrl(path);
   return `${API_BASE}${path}`;
+}
+
+export function safeHttpUrl(
+  raw: string | null | undefined,
+  fallback: string | null = null,
+): string | null {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+  } catch {
+    // Reject malformed or non-HTTP(S) schemes (e.g. javascript:, data:)
+  }
+  return fallback;
 }
 
 export function formatSocialPostUrl(
   platform: string | null | undefined,
   url: string | null | undefined,
 ): string | null {
-  if (!url) return null;
-  const trimmed = url.trim();
-  if (!trimmed) return null;
+  const safeOriginal = safeHttpUrl(url);
+  if (!safeOriginal) return null;
   const plat = (platform || "").toLowerCase();
   if (
     plat === "youtube" ||
-    trimmed.toLowerCase().includes("youtube.com") ||
-    trimmed.toLowerCase().includes("youtu.be")
+    safeOriginal.toLowerCase().includes("youtube.com") ||
+    safeOriginal.toLowerCase().includes("youtu.be")
   ) {
     try {
-      const parsed = new URL(trimmed);
+      const parsed = new URL(safeOriginal);
       const host = parsed.hostname.toLowerCase();
       let videoId: string | null = null;
       if (host === "youtu.be" || host === "www.youtu.be") {
@@ -417,14 +434,14 @@ export function formatSocialPostUrl(
           videoId = cleanPath.slice("/shorts/".length).split("/")[0] || null;
         }
       }
-      if (videoId) {
-        return `https://www.youtube.com/shorts/${videoId}`;
+      if (videoId && /^[A-Za-z0-9_-]{4,20}$/.test(videoId)) {
+        return `https://www.youtube.com/shorts/${encodeURIComponent(videoId)}`;
       }
     } catch {
-      // Keep original URL if unparseable
+      // Fall back to validated HTTP(S) URL
     }
   }
-  return trimmed;
+  return safeOriginal;
 }
 
 export async function fetchVoices(refresh = false): Promise<{

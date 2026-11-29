@@ -34,6 +34,7 @@ import {
   publishBrandItemToZernioApi,
   publishCarouselToZernioApi,
   publishReelToZernioApi,
+  safeHttpUrl,
 } from "../lib/api";
 import { notifyZernioPublishStarted } from "./PublishInboxBell";
 
@@ -223,8 +224,11 @@ export default function PublishSocialModal({
       const redirectUrl =
         typeof window !== "undefined" ? window.location.href : undefined;
       const res = await connectZernioPlatformApi(platformId, redirectUrl);
-      if (res.auth_url) {
-        window.open(res.auth_url, "_blank", "noopener,noreferrer");
+      const safeAuthUrl = safeHttpUrl(res.auth_url);
+      if (safeAuthUrl) {
+        window.open(safeAuthUrl, "_blank", "noopener,noreferrer");
+      } else if (res.auth_url) {
+        setError("Received an invalid OAuth URL from Zernio.");
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : `Could not connect ${platformId}`);
@@ -823,7 +827,7 @@ export default function PublishSocialModal({
                                   <a
                                     href={postUrl}
                                     target="_blank"
-                                    rel="noreferrer"
+                                    rel="noopener noreferrer"
                                     className="inline-flex items-center gap-1 font-semibold text-emerald-300 hover:text-amber-300 underline"
                                   >
                                     Watch
@@ -845,9 +849,9 @@ export default function PublishSocialModal({
 
                 <div className="pt-2 flex items-center justify-between gap-3">
                   <a
-                    href={status?.dashboard_url || "https://zernio.com"}
+                    href={safeHttpUrl(status?.dashboard_url, "https://zernio.com") || "https://zernio.com"}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white transition"
                   >
                     <span>Open Zernio Dashboard</span>
@@ -902,9 +906,9 @@ export default function PublishSocialModal({
                     </p>
                   </div>
                   <a
-                    href={status?.dashboard_url || "https://zernio.com"}
+                    href={safeHttpUrl(status?.dashboard_url, "https://zernio.com") || "https://zernio.com"}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-xs text-zinc-200 transition"
                   >
                     <span>Zernio Dashboard</span>
@@ -1076,13 +1080,14 @@ export default function PublishSocialModal({
                           {post.platforms
                             ?.filter((pl) => pl.platform_post_url)
                             .map((pl) => {
-                              const postUrl = formatSocialPostUrl(pl.platform, pl.platform_post_url) || "#";
+                              const postUrl = formatSocialPostUrl(pl.platform, pl.platform_post_url);
+                              if (!postUrl) return null;
                               return (
                                 <a
                                   key={`${pl.platform}:${postUrl}`}
                                   href={postUrl}
                                   target="_blank"
-                                  rel="noreferrer"
+                                  rel="noopener noreferrer"
                                   className="p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.12] text-zinc-300 hover:text-white"
                                   title={`Open on ${pl.platform}`}
                                 >

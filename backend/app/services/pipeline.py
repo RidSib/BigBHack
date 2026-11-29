@@ -58,8 +58,27 @@ _REEL_MTIMES: dict[str, float] = {}
 _SUBSCRIBERS: dict[str, list[asyncio.Queue[str]]] = {}
 
 
+_SAFE_REEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
+
+
+def _safe_reel_path(reel_id: str, *parts: str) -> Path:
+    cleaned = (reel_id or "").strip()
+    if not cleaned or not _SAFE_REEL_ID_RE.fullmatch(cleaned):
+        raise ValueError("Invalid reel_id")
+    base = DATA_DIR.resolve()
+    target = base / cleaned
+    for part in parts:
+        if ".." in part or "/" in part or "\\" in part:
+            raise ValueError("Invalid file path")
+        target = target / part
+    resolved = target.resolve()
+    if not resolved.is_relative_to(base):
+        raise ValueError("Reel path escapes data root")
+    return resolved
+
+
 def reel_dir_for(reel_id: str) -> Path:
-    d = DATA_DIR / reel_id
+    d = _safe_reel_path(reel_id)
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -145,12 +164,16 @@ def _ensure_assets_backfilled(reel: ReelProject) -> None:
 
 
 def load_reel(reel_id: str) -> ReelProject | None:
-    path = DATA_DIR / reel_id / "project.json"
-    if not path.exists():
-        return _REELS.get(reel_id)
+    try:
+        safe_id = (reel_id or "").strip()
+        path = _safe_reel_path(safe_id, "project.json")
+    except ValueError:
+        return None
+    if not path.is_file():
+        return _REELS.get(safe_id)
     mtime = path.stat().st_mtime
-    if reel_id in _REELS and _REEL_MTIMES.get(reel_id) == mtime:
-        return _REELS[reel_id]
+    if safe_id in _REELS and _REEL_MTIMES.get(safe_id) == mtime:
+        return _REELS[safe_id]
     try:
         reel = ReelProject.model_validate_json(path.read_text(encoding="utf-8"))
         _ensure_assets_backfilled(reel)

@@ -96,9 +96,35 @@ export default function AnimatedVectorStage({
       return;
     }
 
-    host.innerHTML = svgText;
-    const svg = host.querySelector("svg");
-    if (!svg) return;
+    // Parse & sanitize SVG via DOMParser (avoids unsafe innerHTML/document write sinks)
+    const parser = new DOMParser();
+    const parsedDoc = parser.parseFromString(svgText, "image/svg+xml");
+    const parsedSvg = parsedDoc.documentElement;
+    if (!parsedSvg || parsedSvg.tagName.toLowerCase() !== "svg") {
+      host.replaceChildren();
+      animItemsRef.current = [];
+      return;
+    }
+
+    parsedSvg
+      .querySelectorAll("script, foreignObject, iframe, object, embed")
+      .forEach((el) => el.remove());
+    parsedSvg.querySelectorAll("*").forEach((el) => {
+      Array.from(el.attributes).forEach((attr) => {
+        const name = attr.name.toLowerCase();
+        const val = attr.value.trim().toLowerCase();
+        if (
+          name.startsWith("on") ||
+          ((name === "href" || name === "xlink:href" || name === "src") &&
+            (val.startsWith("javascript:") || val.startsWith("data:text/html")))
+        ) {
+          el.removeAttribute(attr.name);
+        }
+      });
+    });
+
+    const svg = document.importNode(parsedSvg, true) as unknown as SVGSVGElement;
+    host.replaceChildren(svg);
 
     svg.setAttribute("width", "100%");
     svg.setAttribute("height", "100%");

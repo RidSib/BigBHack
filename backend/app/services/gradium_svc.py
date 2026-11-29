@@ -326,8 +326,9 @@ async def synthesize_scene(
                 else:
                     raise
 
-    assert last_err is not None
-    raise last_err
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("Gradium TTS failed without exception details")
 
 
 def _slice_wav_bytes_sync(wav_bytes: bytes, start_s: float, end_s: float) -> bytes:
@@ -447,8 +448,9 @@ async def synthesize_reel_continuous(
                     raise
 
     if raw_data is None:
-        assert last_err is not None
-        raise last_err
+        if last_err is not None:
+            raise last_err
+        raise RuntimeError("Gradium continuous TTS produced no audio data")
 
     fixed_wav, total_dur = _fix_streaming_wav_and_duration(raw_data)
     mastered_wav = await asyncio.to_thread(_master_vocal_wav_sync, fixed_wav)

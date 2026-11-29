@@ -73,6 +73,7 @@ from app.fab16.social_analytics import (
     get_social_analytics_report,
     log_fab16_event,
     propose_social_learning_patch,
+    run_readonly_clickhouse_sql,
     sync_social_analytics_to_clickhouse,
 )
 from app.fab16.storage import load_brand, subscribe_brand, unsubscribe_brand
@@ -131,6 +132,18 @@ async def get_social_analytics(
 @fab16_router.post("/analytics/social/sync")
 async def post_sync_social_analytics(brand_id: str | None = None):
     return await sync_social_analytics_to_clickhouse(fallback_brand_id=brand_id)
+
+
+class ClickhouseSqlPayload(BaseModel):
+    query: str
+
+
+@fab16_router.post("/analytics/sql")
+async def post_clickhouse_sql(req: ClickhouseSqlPayload):
+    try:
+        return await run_readonly_clickhouse_sql(req.query)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @fab16_router.post("/intake/analyze")

@@ -55,10 +55,25 @@ def _utc_now_str(iso_str: str | None = None) -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
-async def _ch_execute(sql: str, body: str | None = None, timeout: float = 12.0) -> str:
+_INSERT_STATEMENTS: dict[str, str] = {
+    "vr_events": "INSERT INTO vr_events FORMAT JSONEachRow",
+    "vr_generations": "INSERT INTO vr_generations FORMAT JSONEachRow",
+    "vr_pipeline_spans": "INSERT INTO vr_pipeline_spans FORMAT JSONEachRow",
+}
+
+
+async def _ch_execute(
+    sql: str,
+    body: str | None = None,
+    query_params: dict[str, Any] | None = None,
+    timeout: float = 12.0,
+) -> str:
     if not is_clickhouse_configured():
         return ""
-    params = {"database": settings.clickhouse_database}
+    params: dict[str, str] = {"database": settings.clickhouse_database}
+    if query_params:
+        for k, v in query_params.items():
+            params[f"param_{k}"] = str(v)
     async with httpx.AsyncClient(timeout=timeout) as client:
         if body is not None:
             params["query"] = sql
@@ -79,8 +94,13 @@ async def _ch_execute(sql: str, body: str | None = None, timeout: float = 12.0) 
         return resp.text
 
 
-async def _ch_query_rows(sql: str, timeout: float = 12.0) -> list[dict[str, Any]]:
-    raw = await _ch_execute(f"{sql.rstrip().rstrip(';')} FORMAT JSONEachRow", timeout=timeout)
+async def _ch_query_rows(
+    sql: str,
+    query_params: dict[str, Any] | None = None,
+    timeout: float = 12.0,
+) -> list[dict[str, Any]]:
+    formatted = sql.rstrip().rstrip(";") + " FORMAT JSONEachRow"
+    raw = await _ch_execute(formatted, query_params=query_params, timeout=timeout)
     rows: list[dict[str, Any]] = []
     for line in raw.splitlines():
         line = line.strip()
@@ -156,7 +176,7 @@ async def ensure_schema() -> bool:
         ]
         try:
             for ddl in ddls:
-                await _ch_execute(ddl, timeout=15.0)
+                await _ch_execute(ddl, timeout=30.0)
             _SCHEMA_READY = True
             return True
         except Exception:
@@ -164,13 +184,14 @@ async def ensure_schema() -> bool:
 
 
 async def _insert_rows(table: str, rows: list[dict[str, Any]]) -> bool:
-    if not rows or not is_clickhouse_configured():
+    insert_sql = _INSERT_STATEMENTS.get(table)
+    if not insert_sql or not rows or not is_clickhouse_configured():
         return False
     if not await ensure_schema():
         return False
     ndjson = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows)
     try:
-        await _ch_execute(f"INSERT INTO {table} FORMAT JSONEachRow", body=ndjson, timeout=10.0)
+        await _ch_execute(insert_sql, body=ndjson, timeout=10.0)
         return True
     except Exception:
         return False
@@ -380,7 +401,7 @@ async def get_analytics_overview(days: int = 30, existing_reels: list[Any] | Non
         await sync_existing_reels_once(existing_reels)
 
     q_meta = "SELECT version() AS version, currentDatabase() AS db"
-    q_events = f"""
+    q_events = """
         SELECT
             countIf(event_type = 'page_view') AS page_views,
             countIf(event_type = 'reel_play') AS plays,
@@ -397,9 +418,9 @@ async def get_analytics_overview(days: int = 30, existing_reels: list[Any] | Non
             uniqExactIf(session_id, session_id != '') AS unique_sessions,
             count() AS total_events
         FROM vr_events
-        WHERE ts >= now() - INTERVAL {days} DAY
+        WHERE ts >= now() - INTERVAL {days:UInt32} DAY
     """
-    q_gens = f"""
+    q_gens = """
         SELECT
             count() AS total_reels,
             countIf(status = 'ready') AS ready_reels,
@@ -409,9 +430,9 @@ async def get_analytics_overview(days: int = 30, existing_reels: list[Any] | Non
             round(coalesce(avgOrNullIf(generation_ms, generation_ms > 0), 0) / 1000.0, 1) AS avg_generation_s,
             round(coalesce(avgOrNullIf(total_duration_s, total_duration_s > 0), 0), 1) AS avg_duration_s
         FROM vr_generations FINAL
-        WHERE ts >= now() - INTERVAL {days} DAY
+        WHERE ts >= now() - INTERVAL {days:UInt32} DAY
     """
-    q_by_mood = f"""
+    q_by_mood = """
         SELECT
             g.mood AS key,
             count() AS reels,
@@ -420,7 +441,7 @@ async def get_analytics_overview(days: int = 30, existing_reels: list[Any] | Non
             sum(coalesce(e.completions, 0)) AS completions,
             sum(coalesce(e.downloads, 0)) AS downloads,
             sum(coalesce(e.shares, 0)) AS shares
-        FROM (SELECT * FROM vr_generations FINAL WHERE ts >= now() - INTERVAL {days} DAY) AS g
+        FROM (SELECT * FROM vr_generations FINAL WHERE ts >= now() - INTERVAL {days:UInt32} DAY) AS g
         LEFT JOIN (
             SELECT
                 reel_id,
@@ -429,14 +450,14 @@ async def get_analytics_overview(days: int = 30, existing_reels: list[Any] | Non
                 countIf(event_type IN ('mp4_download', 'thumbnail_download')) AS downloads,
                 countIf(event_type IN ('share_click', 'social_publish')) AS shares
             FROM vr_events
-            WHERE ts >= now() - INTERVAL {days} DAY
+            WHERE ts >= now() - INTERVAL {days:UInt32} DAY
             GROUP BY reel_id
         ) AS e ON g.reel_id = e.reel_id
         WHERE g.mood != ''
         GROUP BY g.mood
         ORDER BY plays DESC, reels DESC
     """
-    q_by_theme = f"""
+    q_by_theme = """
         SELECT
             g.theme AS key,
             count() AS reels,
@@ -445,7 +466,7 @@ async def get_analytics_overview(days: int = 30, existing_reels: list[Any] | Non
             sum(coalesce(e.completions, 0)) AS completions,
             sum(coalesce(e.downloads, 0)) AS downloads,
             sum(coalesce(e.shares, 0)) AS shares
-        FROM (SELECT * FROM vr_generations FINAL WHERE ts >= now() - INTERVAL {days} DAY) AS g
+        FROM (SELECT * FROM vr_generations FINAL WHERE ts >= now() - INTERVAL {days:UInt32} DAY) AS g
         LEFT JOIN (
             SELECT
                 reel_id,
@@ -454,14 +475,14 @@ async def get_analytics_overview(days: int = 30, existing_reels: list[Any] | Non
                 countIf(event_type IN ('mp4_download', 'thumbnail_download')) AS downloads,
                 countIf(event_type IN ('share_click', 'social_publish')) AS shares
             FROM vr_events
-            WHERE ts >= now() - INTERVAL {days} DAY
+            WHERE ts >= now() - INTERVAL {days:UInt32} DAY
             GROUP BY reel_id
         ) AS e ON g.reel_id = e.reel_id
         WHERE g.theme != ''
         GROUP BY g.theme
         ORDER BY plays DESC, reels DESC
     """
-    q_top_reels = f"""
+    q_top_reels = """
         SELECT
             g.reel_id AS reel_id,
             g.title AS title,
@@ -475,7 +496,7 @@ async def get_analytics_overview(days: int = 30, existing_reels: list[Any] | Non
             coalesce(e.completions, 0) AS completions,
             coalesce(e.downloads, 0) AS downloads,
             coalesce(e.shares, 0) AS shares
-        FROM (SELECT * FROM vr_generations FINAL WHERE ts >= now() - INTERVAL {days} DAY) AS g
+        FROM (SELECT * FROM vr_generations FINAL WHERE ts >= now() - INTERVAL {days:UInt32} DAY) AS g
         LEFT JOIN (
             SELECT
                 reel_id,
@@ -484,13 +505,13 @@ async def get_analytics_overview(days: int = 30, existing_reels: list[Any] | Non
                 countIf(event_type IN ('mp4_download', 'thumbnail_download')) AS downloads,
                 countIf(event_type IN ('share_click', 'social_publish')) AS shares
             FROM vr_events
-            WHERE ts >= now() - INTERVAL {days} DAY
+            WHERE ts >= now() - INTERVAL {days:UInt32} DAY
             GROUP BY reel_id
         ) AS e ON g.reel_id = e.reel_id
         ORDER BY (coalesce(e.plays, 0) + coalesce(e.completions, 0) * 2 + coalesce(e.downloads, 0) * 3 + coalesce(e.shares, 0) * 2) DESC, g.review_score DESC, g.ts DESC
         LIMIT 8
     """
-    q_spans = f"""
+    q_spans = """
         SELECT
             stage,
             count() AS calls,
@@ -498,7 +519,7 @@ async def get_analytics_overview(days: int = 30, existing_reels: list[Any] | Non
             round(avg(duration_ms)) AS avg_ms,
             round(quantile(0.95)(duration_ms)) AS p95_ms
         FROM vr_pipeline_spans
-        WHERE ts >= now() - INTERVAL {days} DAY
+        WHERE ts >= now() - INTERVAL {days:UInt32} DAY
         GROUP BY stage
         ORDER BY calls DESC
     """
@@ -516,15 +537,16 @@ async def get_analytics_overview(days: int = 30, existing_reels: list[Any] | Non
         LIMIT 12
     """
 
+    days_param = {"days": days}
     try:
         meta_r, ev_r, gen_r, mood_r, theme_r, top_r, span_r, recent_r = await asyncio.gather(
             _ch_query_rows(q_meta),
-            _ch_query_rows(q_events),
-            _ch_query_rows(q_gens),
-            _ch_query_rows(q_by_mood),
-            _ch_query_rows(q_by_theme),
-            _ch_query_rows(q_top_reels),
-            _ch_query_rows(q_spans),
+            _ch_query_rows(q_events, query_params=days_param),
+            _ch_query_rows(q_gens, query_params=days_param),
+            _ch_query_rows(q_by_mood, query_params=days_param),
+            _ch_query_rows(q_by_theme, query_params=days_param),
+            _ch_query_rows(q_top_reels, query_params=days_param),
+            _ch_query_rows(q_spans, query_params=days_param),
             _ch_query_rows(q_recent),
         )
     except Exception as exc:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,9 +12,29 @@ from typing import Any
 from app.config import BACKEND_DIR
 from app.fab16.models import BrandBrain
 
-BRANDS_DIR = BACKEND_DIR / "data" / "brands"
+BRANDS_DIR = (BACKEND_DIR / "data" / "brands").resolve()
 BRANDS_DIR.mkdir(parents=True, exist_ok=True)
 DELETED_DEMOS_FILE = BRANDS_DIR / ".deleted_demos.json"
+
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
+
+
+def _sanitize_segment(raw: str, label: str = "identifier") -> str:
+    cleaned = (raw or "").strip()
+    if not cleaned or ".." in cleaned or "/" in cleaned or "\\" in cleaned or not _SAFE_SEGMENT_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid {label}")
+    return cleaned
+
+
+def _safe_under(base: Path, *segments: str) -> Path:
+    base_resolved = base.resolve()
+    target = base_resolved
+    for seg in segments:
+        target = target / _sanitize_segment(seg, "path segment")
+    resolved = target.resolve()
+    if not resolved.is_relative_to(base_resolved):
+        raise ValueError("Path escapes storage root")
+    return resolved
 
 _BRANDS_CACHE: dict[str, BrandBrain] = {}
 _BRAND_LOCKS: dict[str, asyncio.Lock] = {}
@@ -76,8 +97,7 @@ def get_brand_lock(brand_id: str) -> asyncio.Lock:
 
 
 def brand_dir_for(brand_id: str) -> Path:
-    safe = Path(brand_id).name
-    d = BRANDS_DIR / safe
+    d = _safe_under(BRANDS_DIR, brand_id)
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -186,7 +206,9 @@ def _write_compiled_files(brand: BrandBrain, bdir: Path) -> None:
     (wiki_dir / "index.md").write_text(compile_wiki_index_md(brand), encoding="utf-8")
 
     for page in brand.wiki_pages:
-        layer_dir = wiki_dir / page.layer
+        safe_layer = re.sub(r"[^a-z0-9_-]+", "-", (page.layer or "identity").lower()).strip("-") or "identity"
+        safe_slug = re.sub(r"[^a-z0-9_-]+", "-", (page.slug or "page").lower()).strip("-") or "page"
+        layer_dir = _safe_under(wiki_dir, safe_layer)
         layer_dir.mkdir(parents=True, exist_ok=True)
         frontmatter = [
             "---",
@@ -200,7 +222,8 @@ def _write_compiled_files(brand: BrandBrain, bdir: Path) -> None:
             "---",
             "",
         ]
-        (layer_dir / f"{page.slug}.md").write_text(
+        page_file = _safe_under(layer_dir, f"{safe_slug}.md")
+        page_file.write_text(
             "\n".join(frontmatter) + page.content_md.strip() + "\n",
             encoding="utf-8",
         )
@@ -281,20 +304,27 @@ def unsubscribe_brand(brand_id: str, q: asyncio.Queue[str]) -> None:
 
 
 def load_brand(brand_id: str) -> BrandBrain | None:
-    if brand_id in _BRANDS_CACHE:
-        return _BRANDS_CACHE[brand_id]
+    try:
+        safe = _sanitize_segment(brand_id, "brand_id")
+    except ValueError:
+        return None
+    if safe in _BRANDS_CACHE:
+        return _BRANDS_CACHE[safe]
     db = get_firestore_client()
     if db is not None:
         try:
-            doc = db.collection("fab16_brands").document(brand_id).get()
+            doc = db.collection("fab16_brands").document(safe).get()
             if doc.exists:
                 brand = BrandBrain.model_validate(doc.to_dict())
                 _BRANDS_CACHE[brand.id] = brand
                 return brand
         except Exception:
             pass
-    path = BRANDS_DIR / Path(brand_id).name / "brand.json"
-    if not path.exists():
+    try:
+        path = _safe_under(BRANDS_DIR, safe, "brand.json")
+    except ValueError:
+        return None
+    if not path.is_file():
         return None
     try:
         brand = BrandBrain.model_validate_json(path.read_text(encoding="utf-8"))
@@ -351,9 +381,10 @@ def _record_deleted_demo_id(brand_id: str) -> None:
 
 def delete_brand_storage(brand_id: str) -> bool:
     """Permanently delete a brand workspace from disk and memory cache."""
-    safe = Path(brand_id).name
-    target = (BRANDS_DIR / safe).resolve()
-    if not str(target).startswith(str(BRANDS_DIR.resolve())):
+    try:
+        safe = _sanitize_segment(brand_id, "brand_id")
+        target = _safe_under(BRANDS_DIR, safe)
+    except ValueError:
         return False
 
     existed = target.exists() or (safe in _BRANDS_CACHE)

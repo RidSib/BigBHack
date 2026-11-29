@@ -378,7 +378,8 @@ async def export_reel(
         save_reel(reel)
     await export_reel_mp4_task(reel_id)
     updated = load_reel(reel_id)
-    assert updated is not None
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Reel not found")
     return updated.model_dump()
 
 

@@ -1150,6 +1150,13 @@ export interface SocialAnalyticsReport {
     interactions: number;
     snapshots: number;
   }[];
+  hourly_trend?: {
+    bucket: string;
+    platform: string;
+    views: number;
+    interactions: number;
+    snapshots: number;
+  }[];
   retention_curves?: {
     video_id: string;
     elapsed_pct: number;
@@ -1162,6 +1169,70 @@ export interface SocialAnalyticsReport {
     avg_score: number;
     avg_ms: number;
   }[];
+  studio?: {
+    kpis: {
+      page_views: number;
+      unique_sessions: number;
+      plays: number;
+      watch_25: number;
+      watch_50: number;
+      completions: number;
+      completion_rate_pct: number;
+      mp4_downloads: number;
+      shares: number;
+      social_publishes: number;
+      total_events: number;
+      reels_generated: number;
+      thumbnails_generated: number;
+      avg_review_score: number;
+      avg_generation_s: number;
+      avg_duration_s: number;
+    };
+    by_mood: {
+      key: string;
+      reels: number;
+      avg_review_score: number;
+      plays: number;
+      completions: number;
+      completion_rate_pct: number;
+      downloads: number;
+      shares: number;
+    }[];
+    by_theme: {
+      key: string;
+      reels: number;
+      avg_review_score: number;
+      plays: number;
+      completions: number;
+      completion_rate_pct: number;
+      downloads: number;
+      shares: number;
+    }[];
+    pipeline_spans: {
+      stage: string;
+      calls: number;
+      success_rate_pct: number;
+      avg_ms: number;
+      p95_ms: number;
+    }[];
+  } | null;
+}
+
+export interface ClickhouseSqlResult {
+  ok: boolean;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  row_count: number;
+  elapsed_ms: number;
+}
+
+export async function runClickhouseSqlApi(query: string): Promise<ClickhouseSqlResult> {
+  const res = await fab16Fetch(`${FAB16_API_BASE}/api/brands/analytics/sql`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ query }),
+  });
+  return handleJson<ClickhouseSqlResult>(res);
 }
 
 export interface SocialSyncResponse {

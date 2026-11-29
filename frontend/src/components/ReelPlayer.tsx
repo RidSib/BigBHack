@@ -11,6 +11,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import {
+  API_BASE,
   ReelProject,
   THEMES,
   ThemeId,
@@ -259,9 +260,12 @@ export default function ReelPlayer({
 
       if (sc.svg_url && sc.visual_type !== "map" && !sc.raster_url) {
         const key = sc.svg_url;
-        const full = mediaUrl(sc.svg_url);
-        if (full) {
-          fetch(full)
+        // Strictly allow relative backend /media/... paths only (prevents SSRF to arbitrary hosts)
+        const isSafeMediaPath =
+          /^\/media\/[A-Za-z0-9_./-]+(?:\?[A-Za-z0-9_=&.-]*)?$/.test(key) && !key.includes("..");
+        if (isSafeMediaPath) {
+          const safeEndpoint = new URL(key, `${API_BASE.replace(/\/+$/, "")}/`);
+          fetch(safeEndpoint.href, { credentials: "same-origin" })
             .then((r) => (r.ok ? r.text() : ""))
             .then((txt) => {
               if (!cancelled && txt) {

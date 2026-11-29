@@ -14,6 +14,7 @@ from app.services.clickhouse_svc import (
     _ch_query_rows,
     _utc_now_str,
     fire_and_forget,
+    get_analytics_overview,
     is_clickhouse_configured,
 )
 
@@ -136,14 +137,24 @@ async def ensure_social_schema() -> bool:
             return False
 
 
+_SOCIAL_INSERT_STATEMENTS: dict[str, str] = {
+    "social_content_map": "INSERT INTO social_content_map FORMAT JSONEachRow",
+    "social_post_snapshots": "INSERT INTO social_post_snapshots FORMAT JSONEachRow",
+    "social_account_snapshots": "INSERT INTO social_account_snapshots FORMAT JSONEachRow",
+    "yt_retention_points": "INSERT INTO yt_retention_points FORMAT JSONEachRow",
+    "fab16_events": "INSERT INTO fab16_events FORMAT JSONEachRow",
+}
+
+
 async def _insert_social_rows(table: str, rows: list[dict[str, Any]]) -> bool:
-    if not rows or not is_clickhouse_configured():
+    insert_sql = _SOCIAL_INSERT_STATEMENTS.get(table)
+    if not insert_sql or not rows or not is_clickhouse_configured():
         return False
     if not await ensure_social_schema():
         return False
     ndjson = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows)
     try:
-        await _ch_execute(f"INSERT INTO {table} FORMAT JSONEachRow", body=ndjson, timeout=12.0)
+        await _ch_execute(insert_sql, body=ndjson, timeout=12.0)
         return True
     except Exception:
         return False
@@ -738,17 +749,8 @@ async def get_social_analytics_report(
 
     brand_clean = (brand_id or "").strip()
 
-    where_posts = ["1=1"]
-    if plat_clean:
-        where_posts.append(f"m.platform = '{_sql_str(plat_clean)}'")
-    if brand_clean:
-        where_posts.append(f"m.brand_id = '{_sql_str(brand_clean)}'")
-    where_posts_sql = " AND ".join(where_posts)
-
-    where_acct = f"platform = '{_sql_str(plat_clean)}'" if plat_clean else "platform IN ('youtube', 'instagram')"
-
     q_meta = "SELECT version() AS version, currentDatabase() AS db"
-    q_accounts = f"""
+    q_accounts = """
         SELECT
             platform,
             account_id,
@@ -768,11 +770,12 @@ async def get_social_analytics_report(
             toString(max(ts)) AS last_synced_at,
             count() AS snapshot_count
         FROM social_account_snapshots
-        WHERE {where_acct}
+        WHERE (({platform:String} != '' AND platform = {platform:String})
+               OR ({platform:String} = '' AND platform IN ('youtube', 'instagram')))
         GROUP BY platform, account_id
         ORDER BY platform ASC
     """
-    q_posts = f"""
+    q_posts = """
         SELECT
             m.platform AS platform,
             m.post_id AS post_id,
@@ -820,14 +823,15 @@ async def get_social_analytics_report(
                 count() AS snapshots,
                 max(ts) AS last_ts
             FROM social_post_snapshots
-            WHERE ts >= now() - INTERVAL {days} DAY
+            WHERE ts >= now() - INTERVAL {days:UInt32} DAY
             GROUP BY platform, post_id
         ) AS s ON m.platform = s.platform AND m.post_id = s.post_id
-        WHERE {where_posts_sql}
+        WHERE ({platform:String} = '' OR m.platform = {platform:String})
+          AND ({brand_id:String} = '' OR m.brand_id = {brand_id:String})
         ORDER BY views DESC, likes DESC, m.published_at DESC
         LIMIT 50
     """
-    q_by_platform = f"""
+    q_by_platform = """
         SELECT
             m.platform AS platform,
             count() AS posts,
@@ -851,14 +855,15 @@ async def get_social_analytics_report(
                 argMax(saves, ts) AS saves,
                 argMax(engagement_rate, ts) AS engagement_rate
             FROM social_post_snapshots
-            WHERE ts >= now() - INTERVAL {days} DAY
+            WHERE ts >= now() - INTERVAL {days:UInt32} DAY
             GROUP BY platform, post_id
         ) AS s ON m.platform = s.platform AND m.post_id = s.post_id
-        WHERE {where_posts_sql}
+        WHERE ({platform:String} = '' OR m.platform = {platform:String})
+          AND ({brand_id:String} = '' OR m.brand_id = {brand_id:String})
         GROUP BY m.platform
         ORDER BY views DESC, posts DESC
     """
-    q_by_brand = f"""
+    q_by_brand = """
         SELECT
             if(m.brand_name != '', m.brand_name, 'Unattributed Channel') AS brand_label,
             m.brand_id AS brand_id,
@@ -878,15 +883,16 @@ async def get_social_analytics_report(
                 argMax(saves, ts) AS saves,
                 argMax(engagement_rate, ts) AS engagement_rate
             FROM social_post_snapshots
-            WHERE ts >= now() - INTERVAL {days} DAY
+            WHERE ts >= now() - INTERVAL {days:UInt32} DAY
             GROUP BY platform, post_id
         ) AS s ON m.platform = s.platform AND m.post_id = s.post_id
-        WHERE {where_posts_sql}
+        WHERE ({platform:String} = '' OR m.platform = {platform:String})
+          AND ({brand_id:String} = '' OR m.brand_id = {brand_id:String})
         GROUP BY brand_label, m.brand_id
         ORDER BY views DESC, posts DESC
         LIMIT 10
     """
-    q_daily = f"""
+    q_daily = """
         SELECT
             toString(toDate(ts)) AS day,
             platform,
@@ -894,46 +900,64 @@ async def get_social_analytics_report(
             max(likes + comments + shares + saves) AS interactions,
             count() AS snapshots
         FROM social_post_snapshots
-        WHERE ts >= now() - INTERVAL {days} DAY
-          {f"AND platform = '{_sql_str(plat_clean)}'" if plat_clean else ""}
-          {f"AND brand_id = '{_sql_str(brand_clean)}'" if brand_clean else ""}
+        WHERE ts >= now() - INTERVAL {days:UInt32} DAY
+          AND ({platform:String} = '' OR platform = {platform:String})
+          AND ({brand_id:String} = '' OR brand_id = {brand_id:String})
         GROUP BY day, platform
         ORDER BY day ASC
     """
-    q_retention = f"""
+    q_retention = """
         SELECT
             video_id,
             elapsed_pct,
             audience_watch_ratio,
             relative_retention
         FROM yt_retention_points FINAL
-        {f"WHERE brand_id = '{_sql_str(brand_clean)}'" if brand_clean else ""}
+        WHERE ({brand_id:String} = '' OR brand_id = {brand_id:String})
         ORDER BY video_id ASC, elapsed_pct ASC
         LIMIT 200
     """
-    q_fab16 = f"""
+    q_fab16 = """
         SELECT
             event_type,
             count() AS total,
             round(coalesce(avgOrNullIf(score, score > 0), 0), 2) AS avg_score,
             round(avg(duration_ms)) AS avg_ms
         FROM fab16_events
-        WHERE ts >= now() - INTERVAL {days} DAY
-          {f"AND brand_id = '{_sql_str(brand_clean)}'" if brand_clean else ""}
+        WHERE ts >= now() - INTERVAL {days:UInt32} DAY
+          AND ({brand_id:String} = '' OR brand_id = {brand_id:String})
         GROUP BY event_type
         ORDER BY total DESC
     """
 
+    q_hourly = """
+        SELECT
+            toString(toStartOfHour(ts)) AS bucket,
+            platform,
+            sum(views) AS views,
+            sum(likes + comments + shares + saves) AS interactions,
+            count() AS snapshots
+        FROM social_post_snapshots
+        WHERE ts >= now() - INTERVAL {days:UInt32} DAY
+          AND ({platform:String} = '' OR platform = {platform:String})
+          AND ({brand_id:String} = '' OR brand_id = {brand_id:String})
+        GROUP BY bucket, platform
+        ORDER BY bucket ASC
+    """
+
+    q_params = {"days": days, "platform": plat_clean, "brand_id": brand_clean}
     try:
-        meta_r, accts_r, posts_r, plat_r, brand_r, daily_r, ret_r, fab16_r = await asyncio.gather(
+        meta_r, accts_r, posts_r, plat_r, brand_r, daily_r, hourly_r, ret_r, fab16_r, studio_overview = await asyncio.gather(
             _ch_query_rows(q_meta),
-            _ch_query_rows(q_accounts),
-            _ch_query_rows(q_posts),
-            _ch_query_rows(q_by_platform),
-            _ch_query_rows(q_by_brand),
-            _ch_query_rows(q_daily),
-            _ch_query_rows(q_retention),
-            _ch_query_rows(q_fab16),
+            _ch_query_rows(q_accounts, query_params=q_params),
+            _ch_query_rows(q_posts, query_params=q_params),
+            _ch_query_rows(q_by_platform, query_params=q_params),
+            _ch_query_rows(q_by_brand, query_params=q_params),
+            _ch_query_rows(q_daily, query_params=q_params),
+            _ch_query_rows(q_hourly, query_params=q_params),
+            _ch_query_rows(q_retention, query_params=q_params),
+            _ch_query_rows(q_fab16, query_params=q_params),
+            get_analytics_overview(days=days),
         )
     except Exception as exc:
         return {"connected": False, "error": str(exc)[:220]}
@@ -1076,6 +1100,16 @@ async def get_social_analytics_report(
             }
             for r in daily_r
         ],
+        "hourly_trend": [
+            {
+                "bucket": str(r.get("bucket") or ""),
+                "platform": str(r.get("platform") or ""),
+                "views": _safe_int(r.get("views")),
+                "interactions": _safe_int(r.get("interactions")),
+                "snapshots": _safe_int(r.get("snapshots")),
+            }
+            for r in hourly_r
+        ],
         "retention_curves": ret_r,
         "fab16_activity": [
             {
@@ -1086,6 +1120,42 @@ async def get_social_analytics_report(
             }
             for r in fab16_r
         ],
+        "studio": studio_overview if isinstance(studio_overview, dict) and studio_overview.get("connected") else None,
+    }
+
+
+_FORBIDDEN_SQL_RE = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE|REPLACE|ATTACH|DETACH|RENAME|GRANT|REVOKE|SYSTEM|KILL|OPTIMIZE)\b",
+    re.IGNORECASE,
+)
+
+
+async def run_readonly_clickhouse_sql(query: str) -> dict[str, Any]:
+    """Execute a safe read-only SELECT/SHOW/DESCRIBE query against ClickHouse Cloud."""
+    if not is_clickhouse_configured():
+        raise ValueError("ClickHouse Cloud is not configured")
+    cleaned = (query or "").strip().rstrip(";")
+    if not cleaned:
+        raise ValueError("SQL query is empty")
+    if ";" in cleaned:
+        raise ValueError("Only a single read-only SQL statement is allowed")
+    first_word = cleaned.split()[0].upper()
+    if first_word not in ("SELECT", "SHOW", "DESCRIBE", "DESC", "WITH"):
+        raise ValueError("Only read-only SELECT / WITH / SHOW / DESCRIBE queries are permitted")
+    if _FORBIDDEN_SQL_RE.search(cleaned):
+        raise ValueError("Mutating SQL statements are blocked in the live explorer")
+
+    t0 = asyncio.get_running_loop().time()
+    rows = await _ch_query_rows(cleaned, timeout=15.0)
+    elapsed_ms = int((asyncio.get_running_loop().time() - t0) * 1000)
+    capped = rows[:100]
+    cols = list(capped[0].keys()) if capped else []
+    return {
+        "ok": True,
+        "columns": cols,
+        "rows": capped,
+        "row_count": len(rows),
+        "elapsed_ms": elapsed_ms,
     }
 
 

@@ -7,9 +7,9 @@ import re
 import struct
 import subprocess
 import tempfile
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import defusedxml.ElementTree as DefusedET
 import numpy as np
 import resvg_py
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -457,8 +457,7 @@ def _build_progressive_svg_stages(svg_text: str, num_stages: int = 5) -> list[st
     if len(svg_text) > 180_000:
         return [svg_text]
     try:
-        ET.register_namespace("", "http://www.w3.org/2000/svg")
-        root = ET.fromstring(svg_text)
+        root = DefusedET.fromstring(svg_text)
         ignore_tags = {"defs", "title", "desc", "style", "metadata"}
         drawable_indices = [
             i for i, child in enumerate(list(root))
@@ -495,7 +494,9 @@ def _build_progressive_svg_stages(svg_text: str, num_stages: int = 5) -> list[st
                         children[idx].attrib["opacity"] = orig_styles[idx]  # type: ignore[index]
                 else:
                     children[idx].attrib["opacity"] = "0"
-            stages.append(ET.tostring(root, encoding="unicode"))
+            raw_stage = DefusedET.tostring(root, encoding="unicode")
+            clean_stage = re.sub(r"(</?)ns0:", r"\1", raw_stage).replace("xmlns:ns0=", "xmlns=")
+            stages.append(clean_stage)
 
         return stages
     except Exception:
@@ -1542,7 +1543,8 @@ def _render_mp4_sync(reel: ReelProject, reel_dir: Path) -> Path:
                         sc_cur, max(0.0, t - sc_cur.start_s), cur_dur, bd_cur, sb_cur, si_cur, pi_cur, sec_cur, theme, font_stat
                     )
 
-            assert proc.stdin is not None
+            if proc.stdin is None:
+                raise RuntimeError("ffmpeg stdin pipe unavailable")
             proc.stdin.write(frame.tobytes())
     finally:
         if proc.stdin:
