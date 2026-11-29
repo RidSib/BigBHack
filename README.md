@@ -15,6 +15,15 @@ A **fully automated multi-channel content factory and Brand Operating System** b
 | **Social Publishing Pipeline** | **Zernio** | End-to-end OAuth connector and publishing pipeline for Instagram (Reels & Carousels), YouTube Shorts, LinkedIn, X, and Reddit — supporting instant publish, scheduled **Auto-Post** calendar sync, and a live Publish Inbox. |
 | **Content Development & Analytics Tracking** | **ClickHouse** | Tracks content generation pipeline telemetry, iteration scores, and synced social performance metrics (with automated 4-hour YouTube & Instagram → ClickHouse sync). |
 | **Agent Interoperability & Auth** | **MCP Server** (`/mcp`) + **Clerk** | Exposes brand DNA, wiki, Judge scoring, and VectorReel generation tools over JSON-RPC MCP for external coding/marketing agents, with optional Clerk auth and scoped API keys. |
+| **Security & Static Analysis** | **Aikido Security** | Continuous SAST, dependency, and secret scanning — all Critical, High, and Medium vulnerabilities resolved ([Aikido Security scan screenshot](./docs/aikido-security-scan.jpg)). |
+
+---
+
+## Security Verification (Aikido Security)
+
+Scanned and verified with **Aikido Security** ([view full Aikido scan results](./docs/aikido-security-scan.jpg)) — 16 issues resolved including ClickHouse parameterized queries, sanitized `DOMParser` SVG mounting, strict HTTP(S) URL validation, `defusedxml` parsing, path-traversal containment, SSRF guards, and upgraded `numpy`.
+
+![Aikido Security scan showing 16 resolved issues](./docs/aikido-security-scan.jpg)
 
 ---
 
