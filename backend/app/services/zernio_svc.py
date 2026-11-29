@@ -5,6 +5,7 @@ import mimetypes
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 from zernio import Zernio
@@ -13,16 +14,6 @@ from app.config import MUSIC_DIR, settings
 
 SUPPORTED_SOCIAL_PLATFORMS: list[dict[str, Any]] = [
     {
-        "id": "tiktok",
-        "name": "TikTok",
-        "short": "TT",
-        "color": "#FF0050",
-        "supports_video": True,
-        "supports_text": False,
-        "available": True,
-        "note": "9:16 short-form video",
-    },
-    {
         "id": "instagram",
         "name": "Instagram",
         "short": "IG",
@@ -30,7 +21,7 @@ SUPPORTED_SOCIAL_PLATFORMS: list[dict[str, Any]] = [
         "supports_video": True,
         "supports_text": False,
         "available": True,
-        "note": "Reels (9:16 MP4) & cover images",
+        "note": "Reels (9:16 MP4 default) & Carousels (images + music)",
     },
     {
         "id": "youtube",
@@ -41,6 +32,16 @@ SUPPORTED_SOCIAL_PLATFORMS: list[dict[str, Any]] = [
         "supports_text": False,
         "available": True,
         "note": "YouTube Shorts (9:16 MP4)",
+    },
+    {
+        "id": "tiktok",
+        "name": "TikTok",
+        "short": "TT",
+        "color": "#FF0050",
+        "supports_video": True,
+        "supports_text": False,
+        "available": True,
+        "note": "9:16 short-form video",
     },
     {
         "id": "linkedin",
@@ -193,6 +194,32 @@ def _serialize_account(acc: Any) -> dict[str, Any]:
     }
 
 
+def _normalize_platform_post_url(platform: str, url: str | None) -> str | None:
+    if not url or not isinstance(url, str):
+        return url
+    cleaned = url.strip()
+    if not cleaned:
+        return None
+    if platform.lower() == "youtube" or "youtube.com" in cleaned.lower() or "youtu.be" in cleaned.lower():
+        try:
+            parsed = urlparse(cleaned)
+            host = (parsed.netloc or "").lower()
+            video_id: str | None = None
+            if host in {"youtu.be", "www.youtu.be"}:
+                video_id = parsed.path.strip("/").split("/")[0] or None
+            elif host.endswith("youtube.com"):
+                path = parsed.path.rstrip("/")
+                if path == "/watch":
+                    video_id = (parse_qs(parsed.query).get("v") or [None])[0]
+                elif path.startswith("/shorts/"):
+                    video_id = path[len("/shorts/") :].split("/")[0] or None
+            if video_id:
+                return f"https://www.youtube.com/shorts/{video_id}"
+        except Exception:
+            pass
+    return cleaned
+
+
 def _serialize_post(post: Any) -> dict[str, Any]:
     raw = post.model_dump(by_alias=True, mode="json") if hasattr(post, "model_dump") else dict(post)
     platforms_out: list[dict[str, Any]] = []
@@ -202,14 +229,15 @@ def _serialize_post(post: Any) -> dict[str, Any]:
         acc = p.get("accountId")
         acc_id = acc.get("_id") if isinstance(acc, dict) else acc
         acc_user = acc.get("username") if isinstance(acc, dict) else p.get("username")
+        plat_name = str(_enum_val(p.get("platform")) or "")
         platforms_out.append(
             {
-                "platform": str(_enum_val(p.get("platform")) or ""),
+                "platform": plat_name,
                 "account_id": str(acc_id or ""),
                 "username": acc_user or "",
                 "status": str(_enum_val(p.get("status")) or ""),
                 "platform_post_id": p.get("platformPostId"),
-                "platform_post_url": p.get("platformPostUrl"),
+                "platform_post_url": _normalize_platform_post_url(plat_name, p.get("platformPostUrl")),
                 "error_message": p.get("errorMessage"),
                 "published_at": p.get("publishedAt"),
             }
@@ -418,6 +446,11 @@ async def create_social_post(
         }
 
     # Normalize platform target dicts to camelCase expected by Zernio API
+    has_single_video = bool(
+        media_items
+        and len(media_items) == 1
+        and str(media_items[0].get("type", "")).lower() == "video"
+    )
     norm_platforms: list[dict[str, Any]] = []
     for p in platforms:
         plat_name = str(p["platform"]).lower()
@@ -432,6 +465,14 @@ async def create_social_post(
             spec.setdefault("title", (title or content.splitlines()[0] or "VectorReel Short")[:100])
             spec.setdefault("visibility", "public")
             spec.setdefault("madeForKids", False)
+        elif plat_name == "instagram":
+            # Default video uploads to Instagram Reels (shared to main feed grid).
+            # Note: Zernio/Late only accepts contentType="story"; leaving contentType unset
+            # automatically publishes 1 video as an Instagram Reel and 2+ images as a Carousel.
+            if spec.get("contentType") in ("reel", "reels", "carousel", "feed", ""):
+                spec.pop("contentType", None)
+            if has_single_video and spec.get("contentType") != "story":
+                spec.setdefault("shareToFeed", True)
         if spec:
             entry["platformSpecificData"] = spec
         norm_platforms.append(entry)

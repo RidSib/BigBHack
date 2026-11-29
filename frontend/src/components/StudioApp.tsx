@@ -42,6 +42,8 @@ import {
   THEMES,
   ThemeChoice,
   ThemeId,
+  VIDEO_FORMATS,
+  VideoFormat,
   VoiceOption,
   ZernioAccount,
   createReelApi,
@@ -54,7 +56,9 @@ import {
   mediaUrl,
   reviewReelApi,
   revoiceReelApi,
+  toggleReelOutroApi,
   trackAnalyticsEvent,
+  updateReelFormatApi,
   updateReelMusicApi,
 } from "../lib/api";
 import { BrandBrain, fetchBrands } from "../lib/fab16Api";
@@ -65,6 +69,7 @@ import ReviewModal from "./ReviewModal";
 import PromptEditModal from "./PromptEditModal";
 import ThumbnailModal from "./ThumbnailModal";
 import PublishSocialModal from "./PublishSocialModal";
+import PublishInboxBell from "./PublishInboxBell";
 import AnalyticsModal from "./AnalyticsModal";
 
 const MODE_OPTIONS: { id: ModeChoice; label: string }[] = [
@@ -486,10 +491,30 @@ export default function StudioApp({
       const brandPrefix = activeBrand
         ? `[Brand: ${activeBrand.name} — ${activeBrand.tokens.tagline || activeBrand.tokens.positioning}] `
         : "";
+      const brandPalette: Record<string, string> | null = activeBrand
+        ? (() => {
+            const byRole: Record<string, string> = {};
+            for (const c of activeBrand.tokens.colors || []) {
+              if (c.hex) byRole[c.role.toLowerCase()] = c.hex;
+            }
+            const bg = byRole.canvas || activeBrand.tokens.colors?.[0]?.hex;
+            const accent = byRole.accent || byRole.primary || activeBrand.tokens.colors?.[1]?.hex;
+            if (!bg && !accent) return null;
+            return {
+              ...(bg ? { bg } : {}),
+              ...(byRole.surface ? { surface: byRole.surface } : {}),
+              ...(byRole.ink ? { ink: byRole.ink } : {}),
+              ...(byRole.muted ? { muted: byRole.muted } : {}),
+              ...(accent ? { accent, caption_highlight: accent } : {}),
+              ...(byRole.border ? { border: byRole.border } : {}),
+            };
+          })()
+        : null;
       const created = await createReelApi({
         topic: `${brandPrefix}${cleaned}`.slice(0, 595),
         mode,
         theme,
+        visual_format: "auto",
         mood,
         language,
         voice_id: voiceId === "auto" ? null : voiceId,
@@ -498,6 +523,11 @@ export default function StudioApp({
         music_track: createMusicTrack || null,
         generate_thumbnail: createThumbnailEnabled,
         thumbnail_prompt: createThumbnailPrompt.trim() || null,
+        brand_id: activeBrand?.id || null,
+        brand_name: activeBrand?.name || null,
+        brand_logo_url: activeBrand?.tokens.logo_url || null,
+        brand_tagline: activeBrand?.tokens.tagline || activeBrand?.tokens.one_liner || null,
+        brand_palette: brandPalette,
       });
       setActiveReel(created);
       setPreviewTheme(created.theme);
@@ -749,6 +779,8 @@ export default function StudioApp({
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            <PublishInboxBell />
+
             <button
               type="button"
               onClick={() => {
@@ -764,7 +796,7 @@ export default function StudioApp({
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  zernioAccounts.length > 0 ? "bg-emerald-400" : "bg-amber-400"
+                  zernioAccounts.length > 0 ? "bg-emerald-400" : "bg-rose-500"
                 }`}
               />
               <Send className="w-3 h-3" />
@@ -1417,6 +1449,65 @@ export default function StudioApp({
                   <Wand2 className="w-3.5 h-3.5" />
                   <span>Edit with AI</span>
                 </button>
+              )}
+
+              {/* Live Visual Format Switcher + Post-Gen Brand Outro Toggle */}
+              {activeReel && activeReel.status === "ready" && (
+                <>
+                  <select
+                    value={activeReel.visual_format || "full_bleed"}
+                    onChange={async (e) => {
+                      const nextFmt = e.target.value as VideoFormat;
+                      try {
+                        const updated = await updateReelFormatApi(activeReel.id, nextFmt);
+                        setActiveReel(updated);
+                        setRecentReels((prev) =>
+                          prev.map((r) => (r.id === updated.id ? updated : r))
+                        );
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                    title="Switch video layout format"
+                    className="h-8 rounded-xl bg-black/40 border border-white/[0.09] px-2.5 text-xs text-zinc-200 focus:outline-none cursor-pointer"
+                  >
+                    {VIDEO_FORMATS.map((vf) => (
+                      <option key={vf.id} value={vf.id} className="bg-zinc-900">
+                        {vf.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const updated = await toggleReelOutroApi(activeReel.id, {
+                          outro_enabled: !activeReel.outro_enabled,
+                          outro_cta:
+                            activeReel.outro_cta ||
+                            (activeReel.brand_name
+                              ? `Explore ${activeReel.brand_name}`
+                              : "Follow for more"),
+                        });
+                        setActiveReel(updated);
+                        setRecentReels((prev) =>
+                          prev.map((r) => (r.id === updated.id ? updated : r))
+                        );
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1 h-8 px-2.5 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+                      activeReel.outro_enabled
+                        ? "bg-violet-500/25 border-violet-400/55 text-violet-200"
+                        : "bg-white/[0.04] border-white/[0.09] text-zinc-300 hover:border-violet-400/45"
+                    }`}
+                    title="Toggle 2.6s Brand Promo Outro cut at the end of this video"
+                  >
+                    <span>{activeReel.outro_enabled ? "Outro ON" : "+ Outro"}</span>
+                  </button>
+                </>
               )}
 
               {/* Live Music Toggle + Instant Track Selector (works BEFORE & WHILE PLAYING!) */}

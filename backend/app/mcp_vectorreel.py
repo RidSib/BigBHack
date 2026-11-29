@@ -177,7 +177,7 @@ VECTORREEL_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "export_reel_mp4",
-        "description": "Render or re-export the 1080x1920 H.264/AAC MP4 video (with 'MADE WITH FAB16' watermark and mixed music).",
+        "description": "Render or re-export the clean 1080x1920 H.264/AAC MP4 video with synced captions and mixed music.",
         "inputSchema": {
             "type": "object",
             "properties": {

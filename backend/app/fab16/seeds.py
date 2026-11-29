@@ -1607,9 +1607,14 @@ def _enrich_demo_brand(brand: BrandBrain) -> bool:
 
 
 def ensure_demo_brands() -> None:
-    """Seed and backfill the 3 vivid contrasting demo Brand Brains."""
+    """Seed and backfill the 3 vivid contrasting demo Brand Brains (respecting user deletions)."""
+    from app.fab16.storage import get_deleted_demo_ids
+
+    deleted_demos = get_deleted_demo_ids()
     for builder in (_make_kestrel, _make_solis, _make_meridian):
         demo = builder()
+        if demo.id in deleted_demos:
+            continue
         path = BRANDS_DIR / demo.id / "brand.json"
         if not path.exists():
             _enrich_demo_brand(demo)

@@ -110,6 +110,47 @@ with sync_playwright() as p:
           }
         } catch {}
       }
+      const resolveUrl = (u) => {
+        if (!u) return '';
+        try { return new URL(u, location.href).href; } catch { return ''; }
+      };
+      // Extract best real brand logo URL or inline SVG from header/nav/meta icons
+      let logoUrl = '';
+      let logoSvg = '';
+      const headerImgs = Array.from(document.querySelectorAll('header img, nav img, a[href="/"] img, img[class*="logo" i], img[id*="logo" i], img[alt*="logo" i]'));
+      for (const img of headerImgs) {
+        const src = resolveUrl(img.currentSrc || img.getAttribute('src') || '');
+        const r = img.getBoundingClientRect();
+        if (src && !src.startsWith('data:image/gif') && r.width >= 16 && r.width <= 460 && r.height >= 14 && r.height <= 160) {
+          logoUrl = src;
+          break;
+        }
+      }
+      if (!logoUrl) {
+        const iconSels = [
+          'link[rel="apple-touch-icon"]',
+          'link[rel="apple-touch-icon-precomposed"]',
+          'link[rel="icon"][type="image/svg+xml"]',
+          'link[rel="icon"]',
+          'link[rel="shortcut icon"]',
+        ];
+        for (const sel of iconSels) {
+          const el = document.querySelector(sel);
+          const href = resolveUrl(el?.getAttribute('href') || '');
+          if (href) { logoUrl = href; break; }
+        }
+      }
+      const headerSvgs = Array.from(document.querySelectorAll('header a svg, nav a svg, [class*="logo" i] svg'));
+      for (const svg of headerSvgs) {
+        const r = svg.getBoundingClientRect();
+        if (r.width >= 16 && r.width <= 320 && r.height >= 14 && r.height <= 120) {
+          const html = svg.outerHTML || '';
+          if (html.length > 40 && html.length < 14000) {
+            logoSvg = html;
+            break;
+          }
+        }
+      }
       return {
         title: document.title || '',
         body: pick('body'),
@@ -118,6 +159,8 @@ with sync_playwright() as p:
         buttons: buttons.slice(0, 10),
         themeMeta,
         rootVars,
+        logoUrl,
+        logoSvg,
       };
     }''')
     shot = page.screenshot(type="jpeg", quality=68)
@@ -151,6 +194,8 @@ def _extract_url_signals_sync(url: str) -> dict[str, Any]:
         "fonts": [],
         "meta_desc": "",
         "screenshot_bytes": None,
+        "logo_url": None,
+        "logo_svg": None,
     }
 
     # 1. Try real rendered DOM + screenshot via headless Chrome first
@@ -158,6 +203,10 @@ def _extract_url_signals_sync(url: str) -> dict[str, Any]:
     role_colors: dict[str, str] = {}
     fonts_found: list[str] = []
     if chrome_data:
+        if chrome_data.get("logoUrl"):
+            out["logo_url"] = str(chrome_data["logoUrl"]).strip()
+        if chrome_data.get("logoSvg"):
+            out["logo_svg"] = str(chrome_data["logoSvg"]).strip()
         out["title"] = (chrome_data.get("title") or "")[:120]
         if chrome_data.get("screenshot_b64"):
             import base64
@@ -222,6 +271,8 @@ def _extract_url_signals_sync(url: str) -> dict[str, Any]:
             )
             if desc_m:
                 out["meta_desc"] = desc_m.group(1).strip()[:280]
+            if not out.get("logo_url"):
+                out["logo_url"] = _extract_logo_from_html(html, url)
             css_links = re.findall(r'<link[^>]+rel=["\']stylesheet["\'][^>]+href=["\']([^"\']+)["\']', html, re.IGNORECASE)
             corpus = html
             for href in css_links[:3]:
@@ -249,7 +300,90 @@ def _extract_url_signals_sync(url: str) -> dict[str, Any]:
     out["computed_roles"] = role_colors
     out["colors"] = merged_colors[:8]
     out["fonts"] = list(dict.fromkeys(f for f in fonts_found if f and len(f) < 40))[:6]
+    if not out.get("logo_url"):
+        host = re.sub(r"^https?://", "", url.strip()).split("/")[0].strip()
+        if host and "." in host:
+            out["logo_url"] = f"https://www.google.com/s2/favicons?domain={host}&sz=128"
     return out
+
+
+def _extract_logo_from_html(html: str, base_url: str) -> str | None:
+    """Parse HTML quickly for crisp brand logo <img>, apple-touch-icon, SVG favicon, or standard icon."""
+    # 1. Explicit logo <img> tag
+    for m in re.finditer(r"<img\b([^>]+)>", html, re.IGNORECASE):
+        attrs = m.group(1)
+        if not re.search(r"logo", attrs, re.IGNORECASE):
+            continue
+        src_m = re.search(r'src=["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+        if src_m:
+            src = src_m.group(1).strip()
+            if src and not src.startswith("data:image/gif"):
+                return urljoin(base_url, src)
+    # 2. High-res icons (<link rel="apple-touch-icon"> or SVG/PNG <link rel="icon">)
+    link_tags = re.findall(r"<link\b[^>]+>", html, re.IGNORECASE)
+    ranked: list[tuple[int, str]] = []
+    for tag in link_tags:
+        rel_m = re.search(r'rel=["\']([^"\']+)["\']', tag, re.IGNORECASE)
+        href_m = re.search(r'href=["\']([^"\']+)["\']', tag, re.IGNORECASE)
+        if not (rel_m and href_m):
+            continue
+        rel = rel_m.group(1).lower()
+        href = href_m.group(1).strip()
+        if not href:
+            continue
+        full = urljoin(base_url, href)
+        if "apple-touch-icon" in rel:
+            ranked.append((0, full))
+        elif "icon" in rel and (".svg" in href.lower() or "image/svg" in tag.lower()):
+            ranked.append((1, full))
+        elif "icon" in rel:
+            ranked.append((2, full))
+    if ranked:
+        ranked.sort(key=lambda x: x[0])
+        return ranked[0][1]
+    return None
+
+
+def fetch_brand_logo_sync(url: str) -> tuple[str | None, str | None]:
+    """Fast real-website logo puller (HTML icons/logo img -> Chrome fallback -> Google high-res favicon)."""
+    clean_url = url.strip()
+    if not clean_url:
+        return None, None
+    if not clean_url.startswith(("http://", "https://")):
+        clean_url = "https://" + clean_url
+    host = re.sub(r"^https?://", "", clean_url).split("/")[0].strip()
+    logo_url: str | None = None
+    logo_svg: str | None = None
+
+    # 1. Fast HTML fetch first (<1.5s)
+    try:
+        with httpx.Client(timeout=6.0, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0 Fab16BrandBot/2.0"}) as client:
+            resp = client.get(clean_url)
+            if resp.status_code < 400 and resp.text:
+                logo_url = _extract_logo_from_html(resp.text[:160_000], str(resp.url))
+    except Exception:
+        pass
+
+    # 2. If fast HTML missed an SPA/JS-rendered logo, try headless Chrome DOM extraction
+    if not logo_url:
+        try:
+            cdata = _crawl_with_chrome_sync(clean_url)
+            if cdata.get("logoUrl"):
+                logo_url = str(cdata["logoUrl"]).strip()
+            if cdata.get("logoSvg"):
+                logo_svg = str(cdata["logoSvg"]).strip()
+        except Exception:
+            pass
+
+    # 3. Clean universal fallback via high-res Google favicon service for real domains
+    if not logo_url and host and "." in host:
+        logo_url = f"https://www.google.com/s2/favicons?domain={host}&sz=128"
+
+    return logo_url, logo_svg
+
+
+async def fetch_brand_logo(url: str) -> tuple[str | None, str | None]:
+    return await asyncio.to_thread(fetch_brand_logo_sync, url)
 
 
 # ---------------------------------------------------------------------------
@@ -259,83 +393,108 @@ def _extract_url_signals_sync(url: str) -> dict[str, Any]:
 class _CompetitorSynthOut(BaseModel):
     brand_name: str
     category: str
-    whitespace_summary: str = Field(description="1-2 crisp sentences on the visual & content whitespace this brand can own.")
+    whitespace_summary: str = Field(description="2 crisp sentences summarizing the competitive landscape and the clear positioning/content whitespace this brand can own.")
     top_demand_signals: list[str] = Field(description="3-4 short proven topics/formats earning attention in this category.")
     cliches_to_break: list[str] = Field(description="3-4 short overused competitor clichés to invert.")
-    competitors: list[CompetitorProfile] = Field(description="3 real competitors with winning formats, best angles, clichés, and counter-angles.")
+    competitors: list[CompetitorProfile] = Field(description="3 to 4 real competitors with executive summary, winning formats, 2-3 real popular_posts with source URLs, strengths, weaknesses, clichés, and counter-angles.")
 
 
 def _tavily_competitor_search_sync(query: str, url: str | None = None) -> tuple[str, list[BrandSource]]:
+    from concurrent.futures import ThreadPoolExecutor
     from app.fab16.storage import now_iso
 
     if not settings.tavily_api_key:
         return f"Target: {query}", []
 
-    client = TavilyClient(api_key=settings.tavily_api_key)
     ts = now_iso()
     clean_q = query.strip()[:180]
+
+    # Thorough 5-angle Tavily search: competitors, Reddit sentiment, viral/popular videos, top editorial posts, & direct niche comparison
+    query_specs: list[tuple[str, str]] = [
+        (f"{clean_q} top competitors alternatives comparison 2025 2026", "advanced"),
+        (f"site:reddit.com {clean_q} best alternative OR complaints OR honest review", "basic"),
+        (f"{clean_q} most popular viral YouTube TikTok video OR campaign", "advanced"),
+        (f"{clean_q} top blog posts teardowns LinkedIn X thread content strategy", "basic"),
+        (f"{clean_q} market leaders social media top performing posts", "basic"),
+    ]
+    if url:
+        dom = re.sub(r"^https?://", "", url.strip()).split("/")[0]
+        if dom:
+            query_specs.append((f"{dom} competitors alternatives reviews", "basic"))
+
+    def _run_one(spec: tuple[int, str, str]) -> tuple[int, str, list[dict[str, Any]], str]:
+        q_idx, q_str, depth = spec
+        try:
+            c = TavilyClient(api_key=settings.tavily_api_key)
+            res = c.search(query=q_str[:360], search_depth=depth, max_results=5, include_answer=True)
+            return q_idx, q_str, (res.get("results") or [])[:5], (res.get("answer") or "").strip()
+        except Exception:
+            return q_idx, q_str, [], ""
+
     sources: list[BrandSource] = []
     chunks: list[str] = []
-
-    queries = [
-        f"{clean_q} top competitors alternatives comparison",
-        f"site:reddit.com {clean_q} review OR complaints OR best alternative",
-        f"{clean_q} best content marketing viral posts blog teardowns",
-    ]
     seen_urls: set[str] = set()
-    for q_idx, q_str in enumerate(queries):
-        try:
-            res = client.search(query=q_str[:360], search_depth="basic", max_results=4, include_answer=True)
-            ans = (res.get("answer") or "").strip()
-            if ans:
-                chunks.append(f"[Search {q_idx + 1} Summary: {q_str}]\n{ans}")
-            for item in res.get("results", [])[:4]:
-                u = (item.get("url") or "").strip()
-                t = (item.get("title") or u).strip()
-                c = (item.get("content") or "").strip()
-                if c:
-                    chunks.append(f"- {t} ({u}): {c[:420]}")
-                if u and u not in seen_urls:
-                    seen_urls.add(u)
-                    sources.append(
-                        BrandSource(
-                            id=f"src:comp-{len(sources) + 1}",
-                            kind="research",
-                            title=t[:100],
-                            url=u,
-                            excerpt=c[:200],
-                            captured_at=ts,
-                        )
-                    )
-        except Exception:
-            continue
 
-    return "\n\n".join(chunks)[:7500], sources[:8]
+    with ThreadPoolExecutor(max_workers=len(query_specs)) as ex:
+        results = list(ex.map(_run_one, [(i, q, d) for i, (q, d) in enumerate(query_specs)]))
+
+    for q_idx, q_str, items, ans in sorted(results, key=lambda x: x[0]):
+        if ans:
+            chunks.append(f"[Tavily Query {q_idx + 1}: {q_str}]\n{ans}")
+        for item in items:
+            u = (item.get("url") or "").strip()
+            t = (item.get("title") or u).strip()
+            c = (item.get("content") or "").strip()
+            if c:
+                chunks.append(f"- TITLE: {t}\n  URL: {u}\n  SNIPPET: {c[:480]}")
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                sources.append(
+                    BrandSource(
+                        id=f"src:comp-{len(sources) + 1}",
+                        kind="research",
+                        title=t[:110],
+                        url=u,
+                        excerpt=c[:220],
+                        captured_at=ts,
+                    )
+                )
+
+    return "\n\n".join(chunks)[:12500], sources[:14]
 
 
 def _analyze_competitors_sync(query: str, research_text: str, sources: list[BrandSource]) -> CompetitorAnalysisResponse:
     client = _genai_client()
-    prompt = f"""You are Fab16's Competitive Brand & Content Strategist.
-Analyze the real competitive landscape for this brand/topic using the live Tavily search results below.
+    prompt = f"""You are Fab16's Competitive Brand & Content Intelligence Analyst (powered by live Tavily web search).
+Analyze the real competitive landscape for this brand/topic using the thorough multi-query Tavily search results below.
 
 Target Brand / Topic:
 {query}
 
-Live Tavily Competitor & Reddit/Content Research:
+Live Tavily Competitor, Popular Post & Reddit Research:
 {research_text}
 
 CORE RULE — "Steal the DEMAND SIGNAL, never the VOICE":
-- Identify **3 real competitors** (`id`: `comp:1`, `comp:2`, `comp:3`) with their real URLs (if known), sharp 1-line positioning, 2 `winning_formats`, 2 `best_content_angles` that actually earn attention in this space, 1 `category_cliche` they overuse, and 1 crisp `our_counter_angle` showing how our brand wins differently.
-- Keep EVERY field ultra-concise, scannable, and human-friendly (short punchy phrases, ZERO corporate bloat!).
-- Include real `source_urls` from the Tavily results above."""
+- Identify **3 to 4 real, direct competitors** (`id`: `comp:1`, `comp:2`, `comp:3`, `comp:4`) — make sure they actually compete in the target brand's EXACT domain/niche (never generic unrelated companies!).
+- For EACH competitor provide:
+  - `name` & real `url`
+  - `summary`: sharp 2-sentence executive summary of who they are, who they target, and how they win attention.
+  - `positioning`: crisp 1-line positioning thesis.
+  - `winning_formats` (2-3) & `best_content_angles` (2-3).
+  - `strengths` (2 concise bullets) & `weaknesses` (2 concise gaps we can exploit).
+  - `popular_posts` (**2 to 3 real high-performing/popular posts, videos, teardowns, Reddit threads, or viral campaigns** grounded directly in the Tavily results above! Include `title`, `platform` like `"YouTube"`, `"TikTok"`, `"Reddit"`, `"Blog"`, `"LinkedIn"`, `"X"`, exact `url` from Tavily results when available, `engagement_note` explaining why it stood out, `why_it_worked` in 1 crisp sentence, and `our_spin` showing how our brand can create a stronger counter-post!).
+  - `category_cliche` they overuse & `our_counter_angle` showing how our brand wins differently.
+  - `source_urls` from the Tavily results above and 2-3 lowercase `tags`.
+- Write `whitespace_summary` (2 crisp sentences) capturing the overall market takeaway & clearest opening for our brand.
+- Keep EVERY field concrete, scannable, and grounded in the Tavily evidence — ZERO invented fake URLs!"""
 
     resp = client.models.generate_content(
-        model=MODEL_COMPLEX,
+        model=MODEL_FAST,
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
             response_schema=_CompetitorSynthOut,
-            temperature=0.45,
+            temperature=0.4,
         ),
     )
     parsed = (
@@ -351,7 +510,7 @@ CORE RULE — "Steal the DEMAND SIGNAL, never the VOICE":
         top_demand_signals=parsed.top_demand_signals[:4],
         cliches_to_break=parsed.cliches_to_break[:4],
         competitors=parsed.competitors[:4],
-        sources=sources[:6],
+        sources=sources[:12],
     )
 
 
@@ -578,6 +737,10 @@ async def draft_brand_blueprint(
     )
     ts = now_iso()
     detected_url = url_signals.get("url") or url or None
+    if url_signals.get("logo_url") and not out.tokens.logo_url:
+        out.tokens.logo_url = str(url_signals["logo_url"])
+    if url_signals.get("logo_svg") and not out.tokens.logo_svg:
+        out.tokens.logo_svg = str(url_signals["logo_svg"])
     sources = [
         BrandSource(
             id="src:brief",
@@ -817,7 +980,10 @@ async def synthesize_wiki_and_strategy(
 
 
 def _synthesize_schedule_sync(brand: BrandBrain, selected_channels: list[ContentChannel]) -> _ScheduleSynthOut:
+    from datetime import date as _date
+
     client = _genai_client()
+    today_iso = _date.today().isoformat()
     pillars_summary = "\n".join(f"- {p.id}: {p.name} ({p.thesis}) tags={p.tags}" for p in brand.pillars)
     aud_summary = "\n".join(f"- {a.id}: {a.name} ({a.role})" for a in brand.audiences)
     chan_summary = "\n".join(
@@ -832,7 +998,8 @@ def _synthesize_schedule_sync(brand: BrandBrain, selected_channels: list[Content
     )
 
     prompt = f"""You are Fab16's Executive Content Scheduler for **{brand.name}**.
-Create a ready-to-generate **4-Week (Month) Content Schedule (10 high-conviction items)** deeply tailored to {brand.name}'s Brand Identity, Voice, and Competitor Whitespace.
+Today's date is **{today_iso}**.
+Create a ready-to-generate **4-Week Real-Calendar Content Schedule (10-12 high-conviction items)** starting from {today_iso} and deeply tailored to {brand.name}'s Brand Identity, Voice, and Competitor Whitespace.
 
 Brand Tagline: {brand.tokens.tagline}
 Voice Archetype: {brand.tokens.voice.archetype}
@@ -854,10 +1021,20 @@ Competitor Intelligence (adapt winning demand signals, counter their clichés):
 Wiki Pages (link 2-4 exact IDs in `wiki_links` on EVERY item!):
 {wiki_summary}
 
+CHANNEL CADENCE & PEAK TIMING BEST PRACTICES (FOLLOW STRICTLY):
+- `vectorreel` (Instagram Reels / YouTube Shorts): 3-5x/week · Best days Tue/Thu/Sat/Sun · Peak times `18:00`, `12:00`, or `19:30`.
+- `ig_carousel` (Instagram Carousels — images with background music: famous memes, comic strips, progressing image stories, or editorial swipe decks matching brand tone): 3-4x/week · Best days Mon/Wed/Fri/Sun · Peak times `11:30`, `17:30`, or `20:00`.
+- `linkedin_carousel` (LinkedIn Document PDF Carousels — silent high-signal swipeable PDF decks with executive frameworks, teardowns, and prominent long-form post copy): 2-3x/week · Best days Tue/Wed/Thu · Peak times `08:30`, `10:30`, or `12:00`.
+- `x_thread` (X / Twitter): 3-5x/week · Best days Tue/Wed/Thu · Peak times `09:00` or `12:30`.
+- `linkedin`: 2-3x/week · Best days Tue/Wed/Thu (avoid weekends) · Peak times `08:30` or `10:30`.
+- `reddit`: 1-2x/week · Best days Thu/Fri/Sun · Peak times `10:00` or `14:00`.
+- `article`: 1-2x/week · Best days Tue/Wed · Peak time `09:30`.
+
 RULES:
-- IDs: `sched:01`, `sched:02`, ... `sched:10`.
-- Spread cleanly across `week` 1, 2, 3, and 4 with `month_day` from 1 to 28 (e.g. Week 1: days 2, 4, 5; Week 2: days 9, 11, 12; Week 3: days 16, 18; Week 4: days 23, 25) and matching `day_label` (`Mon`..`Sun`) and `date_label` (`Week 1 · Tue`).
-- Mix all selected channels from {selected_channels} — include at least 3 `vectorreel` items and crisp `reddit`, `x_thread`, `linkedin`, `article` items when selected.
+- IDs: `sched:01`, `sched:02`, ... `sched:12` (10 to 12 items total, max 1-2 items per day so the calendar never looks spammy).
+- Set real `scheduled_date` (`YYYY-MM-DD`, starting on or after {today_iso} across the next 4 weeks) and exact `scheduled_time` (`HH:MM`, 24-hour format matching the channel peak windows above!).
+- Set matching `day_label` (`Mon`..`Sun`), `week` (1..4), `month_day` (day-of-month), and `date_label` (e.g. `Dec 02 · 18:00`).
+- Mix all selected channels from {selected_channels} — include 3-4 `vectorreel` (Shorts/Reels) items AND 2-3 `ig_carousel` (Instagram Carousels: specify creative concepts ranging from famous meme remixes to comic strips to progressing image stories that fit {brand.name}'s tone!) plus balanced `reddit`, `x_thread`, `linkedin`, `article` items when selected.
 - Every item MUST have:
   - Short punchy `title` (4 to 9 words so it reads cleanly on a calendar tile!)
   - `hook`: scroll-stopping opening line in {brand.name}'s EXACT voice.
@@ -865,6 +1042,8 @@ RULES:
   - `competitive_edge`: 1 short phrase noting how it adapts a winning format or counters a competitor cliché.
   - `tags`: 3-4 lowercase tags overlapping Pillar & Wiki tags.
   - `wiki_links`: 2-4 exact `wiki:...` IDs.
+  - `include_outro`: Set `true` ONLY when a promotional brand outro slide/cut (brand logo + name + product CTA) genuinely fits (e.g. product explainers, launches, comparison reels, conversion IG/LinkedIn carousels — roughly 40–60% of `vectorreel`, `ig_carousel`, and `linkedin_carousel` items). Set `false` on pure memes, organic community discussions, Reddit threads, or subtle culture posts where a promo outro would feel salesy!
+  - `outro_cta`: When `include_outro` is `true`, write a crisp 3–6 word product-tailored CTA (e.g. "Host smarter with {brand.name}" or "Start earning on {brand.name}"); otherwise `""`.
   - `status`: `"planned"`."""
 
     resp = client.models.generate_content(
@@ -883,6 +1062,130 @@ RULES:
 
 async def synthesize_schedule(brand: BrandBrain, selected_channels: list[ContentChannel]) -> _ScheduleSynthOut:
     return await asyncio.to_thread(_synthesize_schedule_sync, brand, selected_channels)
+
+
+def _synthesize_campaign_sync(
+    brand: BrandBrain,
+    *,
+    name: str,
+    goal: str,
+    start_iso: str,
+    end_iso: str,
+    duration_days: int,
+    channels: list[ContentChannel],
+    target_platforms: list[str],
+    post_count: int,
+    outro_mode: str,
+    outro_cta: str,
+) -> _ScheduleSynthOut:
+    client = _genai_client()
+    pillars_summary = "\n".join(f"- {p.id}: {p.name} ({p.thesis}) tags={p.tags}" for p in brand.pillars)
+    aud_summary = "\n".join(f"- {a.id}: {a.name} ({a.role})" for a in brand.audiences)
+    wiki_summary = "\n".join(f"- {w.id}: {w.title} tags={w.tags}" for w in brand.wiki_pages)
+    comp_summary = "\n".join(
+        f"- {c.name}: best angles={c.best_content_angles}, cliche={c.category_cliche}, counter={c.our_counter_angle}"
+        for c in brand.competitors
+    )
+
+    outro_rule = (
+        "Set `include_outro: true` on ALL visual channels (`vectorreel`, `ig_carousel`, `linkedin_carousel`) with a punchy campaign CTA."
+        if outro_mode == "all"
+        else "Set `include_outro: false` on ALL items."
+        if outro_mode == "none"
+        else "Set `include_outro: true` ONLY on promotional/launch/conversion visual posts (~50-65% of Reels & Carousels) and `false` on organic/meme/discussion items."
+    )
+    platform_hint = (
+        f"Preferred Social Platforms: {', '.join(target_platforms)} (set `target_platform` on `vectorreel` items to `'instagram'` or `'youtube'` accordingly)."
+        if target_platforms
+        else ""
+    )
+
+    prompt = f"""You are Fab16's Executive Campaign Director for **{brand.name}**.
+Design a cohesive, high-converting **{duration_days}-day marketing campaign** named **"{name}"** running strictly from **{start_iso}** through **{end_iso}** (inclusive).
+
+CAMPAIGN GOAL & BRIEF:
+{goal or f"Build momentum, awareness, and conversions for {brand.name} ({brand.tokens.tagline})."}
+{f"PREFERRED CAMPAIGN CTA: {outro_cta}" if outro_cta else ""}
+
+BRAND DNA:
+- Tagline: {brand.tokens.tagline}
+- Voice Archetype: {brand.tokens.voice.archetype}
+- Banned Phrases (NEVER USE): {brand.tokens.voice.banned_phrases}
+- Default Mood: {brand.tokens.motion_sonic.voice_mood}
+
+Content Pillars (use exact IDs):
+{pillars_summary}
+
+Audiences (use exact IDs):
+{aud_summary}
+
+Competitor Edges:
+{comp_summary or "Counter generic category clichés with crisp proof."}
+
+Wiki Pages (cite 2-3 exact IDs in `wiki_links`):
+{wiki_summary}
+
+CAMPAIGN CONSTRAINTS (STRICT):
+1. Generate EXACTLY **{post_count} scheduled posts** forming a clear multi-stage campaign arc:
+   - Phase 1 (Start): Tease / Pain Point Agitation
+   - Phase 2 (Early-Mid): Core Launch / Product Reveal / Framework
+   - Phase 3 (Mid-Late): Proof / Demo / Competitor Contrast / Meme or Story
+   - Phase 4 (End): Objection Handling & Conversion Push
+2. **DATES**: Every `scheduled_date` MUST be strictly between **{start_iso}** and **{end_iso}** (`YYYY-MM-DD`), evenly paced across the window with realistic peak `scheduled_time` (`HH:MM` 24h).
+3. **CHANNELS (STRICT ALLOW-LIST)**: Use ONLY channels from `{channels}` and balance across all selected channels!
+   - `vectorreel`: Instagram Reels / YouTube Shorts (9:16 animated vector video)
+   - `ig_carousel`: Instagram Carousel (Nano Banana 2.1 images + background music: memes, comics, progressing stories)
+   - `linkedin_carousel`: LinkedIn PDF Document Carousel (silent multi-page swipeable PDF + prominent long-form post text)
+   - `linkedin`: LinkedIn Text Post
+   - `x_thread`: X / Twitter Thread
+   - `reddit`: Reddit Community Discussion (zero salesy spam, authentic value)
+   - `article`: Editorial Article
+   {platform_hint}
+4. **BRAND OUTRO**: {outro_rule}
+5. Every item needs a crisp 4–8 word `title`, scroll-stopping `hook`, detailed `generation_prompt`, `competitive_edge`, 3–4 lowercase `tags`, 2–3 `wiki_links`, and `status: "planned"`."""
+
+    resp = client.models.generate_content(
+        model=MODEL_COMPLEX,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=_ScheduleSynthOut,
+            temperature=0.76,
+        ),
+    )
+    if resp.parsed is not None:
+        return _ScheduleSynthOut.model_validate(resp.parsed)
+    return _ScheduleSynthOut.model_validate(json.loads(resp.text))
+
+
+async def synthesize_campaign(
+    brand: BrandBrain,
+    *,
+    name: str,
+    goal: str,
+    start_iso: str,
+    end_iso: str,
+    duration_days: int,
+    channels: list[ContentChannel],
+    target_platforms: list[str],
+    post_count: int,
+    outro_mode: str,
+    outro_cta: str,
+) -> _ScheduleSynthOut:
+    return await asyncio.to_thread(
+        _synthesize_campaign_sync,
+        brand,
+        name=name,
+        goal=goal,
+        start_iso=start_iso,
+        end_iso=end_iso,
+        duration_days=duration_days,
+        channels=channels,
+        target_platforms=target_platforms,
+        post_count=post_count,
+        outro_mode=outro_mode,
+        outro_cta=outro_cta,
+    )
 
 
 # ---------------------------------------------------------------------------

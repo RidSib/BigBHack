@@ -8,8 +8,10 @@ import {
   ExternalLink,
   Film,
   Image as ImageIcon,
+  Images,
   Link2,
   Loader2,
+  Music,
   Plus,
   RefreshCw,
   Send,
@@ -18,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  CarouselProject,
   ReelProject,
   ZernioAccount,
   ZernioPost,
@@ -26,10 +29,13 @@ import {
   deleteZernioPostApi,
   fetchZernioPosts,
   fetchZernioStatus,
+  formatSocialPostUrl,
   mediaUrl,
   publishBrandItemToZernioApi,
+  publishCarouselToZernioApi,
   publishReelToZernioApi,
 } from "../lib/api";
+import { notifyZernioPublishStarted } from "./PublishInboxBell";
 
 export interface BrandDraftTarget {
   brandId: string;
@@ -38,14 +44,21 @@ export interface BrandDraftTarget {
   title: string;
   content: string;
   reelId?: string | null;
+  carouselId?: string | null;
 }
 
 interface PublishSocialModalProps {
   reel?: ReelProject | null;
+  carousel?: CarouselProject | null;
   brandDraft?: BrandDraftTarget | null;
   initialTab?: "publish" | "accounts";
   onClose: () => void;
-  onPublished?: (result: { message: string; post: ZernioPost; reel?: ReelProject }) => void;
+  onPublished?: (result: {
+    message: string;
+    post: ZernioPost;
+    reel?: ReelProject;
+    carousel?: CarouselProject;
+  }) => void;
 }
 
 const PLATFORM_COLORS: Record<string, string> = {
@@ -72,12 +85,16 @@ function defaultScheduleValue(): string {
 
 export default function PublishSocialModal({
   reel = null,
+  carousel = null,
   brandDraft = null,
   initialTab,
   onClose,
   onPublished,
 }: PublishSocialModalProps) {
-  const hasTarget = Boolean(reel || brandDraft);
+  const hasTarget = Boolean(reel || carousel || brandDraft);
+  const isCarouselTarget = Boolean(
+    carousel || brandDraft?.channel === "ig_carousel" || brandDraft?.carouselId
+  );
   const [tab, setTab] = useState<"publish" | "accounts">(
     initialTab || (hasTarget ? "publish" : "accounts")
   );
@@ -90,9 +107,13 @@ export default function PublishSocialModal({
 
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
   const [title, setTitle] = useState(
-    brandDraft?.title || reel?.title || reel?.topic || ""
+    carousel?.title || brandDraft?.title || reel?.title || reel?.topic || ""
   );
   const [caption, setCaption] = useState(() => {
+    if (carousel) {
+      const tags = (carousel.hashtags || []).map((h) => `#${h.replace(/^#/, "")}`).join(" ");
+      return [carousel.caption || carousel.title, tags].filter(Boolean).join("\n\n");
+    }
     if (brandDraft) return brandDraft.content;
     if (reel) {
       const tags = (reel.hashtags || []).map((h) => `#${h.replace(/^#/, "")}`).join(" ");
@@ -105,7 +126,8 @@ export default function PublishSocialModal({
   const [mediaMode, setMediaMode] = useState<"video" | "thumbnail" | "none">(
     reel ? "video" : brandDraft?.reelId ? "video" : "none"
   );
-  const [includeMusicCredit, setIncludeMusicCredit] = useState(true);
+  const [carouselDelivery, setCarouselDelivery] = useState<"carousel" | "music_reel">("carousel");
+  const [includeMusicCredit, setIncludeMusicCredit] = useState(Boolean(reel));
   const [publishMode, setPublishMode] = useState<"publish_now" | "schedule" | "draft">(
     "publish_now"
   );
@@ -127,9 +149,18 @@ export default function PublishSocialModal({
       setStatus(st);
       setPosts(list);
       if (st.accounts.length > 0) {
-        setSelectedAccountIds((prev) =>
-          prev.length > 0 ? prev : st.accounts.map((a) => a.id)
-        );
+        setSelectedAccountIds((prev) => {
+          if (prev.length > 0) return prev;
+          if (isCarouselTarget) {
+            const carouselCompat = st.accounts.filter((a) =>
+              ["instagram", "facebook", "threads", "linkedin"].includes(
+                (a.platform || "").toLowerCase()
+              )
+            );
+            return (carouselCompat.length > 0 ? carouselCompat : st.accounts).map((a) => a.id);
+          }
+          return st.accounts.map((a) => a.id);
+        });
       } else {
         // Default smoothly to Zernio Draft mode when no social account is linked yet
         setPublishMode((cur) => (cur === "publish_now" ? "draft" : cur));
@@ -140,11 +171,38 @@ export default function PublishSocialModal({
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [isCarouselTarget]);
 
   useEffect(() => {
     loadZernio(false);
   }, [loadZernio]);
+
+  // Live-poll newly submitted post while platforms (like YouTube) finish processing
+  useEffect(() => {
+    if (!successPost?.post?.id) return;
+    const ps = (successPost.post.status || "").toLowerCase();
+    const stillUploading =
+      ["publishing", "processing", "pending", "queued", "partial"].includes(ps) ||
+      (successPost.post.platforms || []).some((p) => {
+        const s = (p.status || "").toLowerCase();
+        return !["published", "failed", "cancelled", "canceled", "draft", "scheduled"].includes(s);
+      });
+    if (!stillUploading) return;
+
+    const timer = window.setInterval(async () => {
+      try {
+        const list = await fetchZernioPosts(20);
+        setPosts(list);
+        const updated = list.find((p) => p.id === successPost.post.id);
+        if (updated) {
+          setSuccessPost((cur) => (cur ? { ...cur, post: updated } : cur));
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [successPost]);
 
   const accounts = useMemo(() => status?.accounts || [], [status]);
   const supportedPlatforms = useMemo(
@@ -221,7 +279,24 @@ export default function PublishSocialModal({
         });
         setSuccessPost({ message: res.message, post: res.post });
         setPosts((prev) => [res.post, ...prev.filter((p) => p.id !== res.post.id)]);
+        notifyZernioPublishStarted();
         onPublished?.({ message: res.message, post: res.post, reel: res.reel });
+      } else if (carousel) {
+        const res = await publishCarouselToZernioApi(carousel.id, {
+          platforms: platformsPayload,
+          caption: caption.trim(),
+          title: title.trim() || carousel.title || carousel.topic,
+          hashtags: carousel.hashtags,
+          mode: publishMode,
+          scheduled_for: scheduledIso,
+          timezone: tz,
+          delivery_format: carouselDelivery,
+          include_music_credit: includeMusicCredit,
+        });
+        setSuccessPost({ message: res.message, post: res.post });
+        setPosts((prev) => [res.post, ...prev.filter((p) => p.id !== res.post.id)]);
+        notifyZernioPublishStarted();
+        onPublished?.({ message: res.message, post: res.post, carousel: res.carousel });
       } else if (brandDraft) {
         const res = await publishBrandItemToZernioApi(
           brandDraft.brandId,
@@ -234,10 +309,13 @@ export default function PublishSocialModal({
             scheduled_for: scheduledIso,
             timezone: tz,
             include_reel_video: mediaMode === "video" && Boolean(brandDraft.reelId),
+            carousel_delivery_format: carouselDelivery,
+            include_music_credit: includeMusicCredit,
           }
         );
         setSuccessPost({ message: res.message, post: res.post });
         setPosts((prev) => [res.post, ...prev.filter((p) => p.id !== res.post.id)]);
+        notifyZernioPublishStarted();
         onPublished?.({ message: res.message, post: res.post });
       }
     } catch (err) {
@@ -260,7 +338,11 @@ export default function PublishSocialModal({
     }
   };
 
-  const previewThumb = reel ? mediaUrl(reel.thumbnail_url || reel.scenes?.[0]?.raster_url || reel.scenes?.[0]?.svg_url) : null;
+  const previewThumb = carousel
+    ? mediaUrl(carousel.slides.find((s) => s.image_url)?.image_url)
+    : reel
+    ? mediaUrl(reel.thumbnail_url || reel.scenes?.[0]?.raster_url || reel.scenes?.[0]?.svg_url)
+    : null;
 
   return (
     <div
@@ -376,21 +458,69 @@ export default function PublishSocialModal({
                     )}
                     <div className="min-w-0">
                       <span className="text-[10px] font-mono uppercase tracking-wider text-amber-400">
-                        {reel ? "VectorReel 9:16 MP4" : `Fab16 · ${brandDraft?.channel}`}
+                        {carousel
+                          ? `Instagram Carousel · ${carousel.slides.length} Slides`
+                          : reel
+                          ? "Video · IG Reel & YT Short"
+                          : brandDraft?.channel === "ig_carousel"
+                          ? "Fab16 · IG Carousel"
+                          : `Fab16 · ${brandDraft?.channel}`}
                       </span>
                       <p className="text-sm font-bold text-white line-clamp-2 leading-snug mt-0.5">
                         {title || "Untitled Post"}
                       </p>
                       {reel && (
                         <p className="text-[11px] font-mono text-zinc-400 mt-1">
-                          {reel.total_duration_s.toFixed(1)}s ·{" "}
-                          {reel.mp4_status === "ready"
-                            ? "HD MP4 ready"
-                            : "Will render MP4 on upload"}
+                          {reel.total_duration_s.toFixed(1)}s · Instagram posts as Reel (Feed + Reels)
+                        </p>
+                      )}
+                      {carousel && (
+                        <p className="text-[11px] font-mono text-zinc-400 mt-1">
+                          {carousel.aspect_ratio} · Nano Banana 2.1
+                          {carousel.music_enabled && carousel.music_track
+                            ? ` · ♫ ${carousel.music_track.replace(".mp3", "").replace(/_/g, " ")}`
+                            : ""}
                         </p>
                       )}
                     </div>
                   </div>
+
+                  {/* Carousel delivery mode selector (Swipeable Images vs Music Slideshow Reel) */}
+                  {isCarouselTarget && (
+                    <div className="space-y-1.5 pt-2 border-t border-white/[0.06]">
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setCarouselDelivery("carousel")}
+                          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-xl text-[11px] font-medium border transition cursor-pointer ${
+                            carouselDelivery === "carousel"
+                              ? "bg-pink-400 text-zinc-950 border-pink-400 font-semibold"
+                              : "bg-white/[0.03] text-zinc-300 border-white/[0.08] hover:bg-white/[0.07]"
+                          }`}
+                        >
+                          <Images className="w-3 h-3" />
+                          <span>IG Carousel (Swipe)</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCarouselDelivery("music_reel")}
+                          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-xl text-[11px] font-medium border transition cursor-pointer ${
+                            carouselDelivery === "music_reel"
+                              ? "bg-amber-400 text-zinc-950 border-amber-400 font-semibold"
+                              : "bg-white/[0.03] text-zinc-300 border-white/[0.08] hover:bg-white/[0.07]"
+                          }`}
+                        >
+                          <Music className="w-3 h-3" />
+                          <span>Music Reel (MP4)</span>
+                        </button>
+                      </div>
+                      <p className="text-[10px] text-zinc-500 leading-snug">
+                        {carouselDelivery === "carousel"
+                          ? "Publishes all Nano Banana 2.1 slides as a native swipeable Instagram Carousel (also LinkedIn-ready)."
+                          : "Renders slides + background music into an MP4 video and publishes as an Instagram Reel / YouTube Short."}
+                      </p>
+                    </div>
+                  )}
 
                   {/* Media attachment selector */}
                   {reel && (
@@ -449,7 +579,7 @@ export default function PublishSocialModal({
                     <div className="space-y-1.5">
                       {accounts.map((acc) => {
                         const selected = selectedAccountIds.includes(acc.id);
-                        const color = PLATFORM_COLORS[acc.platform] || "#F5C518";
+                        const dotCls = acc.is_active !== false ? "bg-emerald-400" : "bg-rose-500";
                         return (
                           <button
                             key={acc.id}
@@ -471,15 +601,13 @@ export default function PublishSocialModal({
                                 />
                               ) : (
                                 <span
-                                  className="w-2.5 h-2.5 rounded-full shrink-0"
-                                  style={{ backgroundColor: color }}
+                                  className={`w-2.5 h-2.5 rounded-full shrink-0 ${dotCls}`}
                                 />
                               )}
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5">
                                   <span
-                                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                                    style={{ backgroundColor: color }}
+                                    className={`w-2 h-2 rounded-full shrink-0 ${dotCls}`}
                                   />
                                   <p className="text-xs font-semibold truncate">
                                     {acc.display_name || acc.username || acc.platform}
@@ -633,7 +761,7 @@ export default function PublishSocialModal({
                 )}
 
                 {successPost && (
-                  <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/35 px-4 py-3 space-y-1.5 text-xs text-emerald-200">
+                  <div className="rounded-xl bg-emerald-500/12 border border-emerald-400/35 px-4 py-3 space-y-2.5 text-xs text-emerald-100">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold flex items-center gap-1.5">
                         <Check className="w-4 h-4 text-emerald-400" />
@@ -643,27 +771,75 @@ export default function PublishSocialModal({
                         {successPost.post.status}
                       </span>
                     </div>
-                    <p className="font-mono text-[10px] text-emerald-300/80">
-                      Zernio Post ID: {successPost.post.id}
-                    </p>
-                    {successPost.post.platforms?.some((p) => p.platform_post_url) && (
-                      <div className="flex flex-wrap gap-2 pt-1">
-                        {successPost.post.platforms
-                          .filter((p) => p.platform_post_url)
-                          .map((p) => (
-                            <a
+
+                    {successPost.post.platforms && successPost.post.platforms.length > 0 && (
+                      <div className="space-y-1.5">
+                        {successPost.post.platforms.map((p) => {
+                          const st = (p.status || "").toLowerCase();
+                          const done = st === "published";
+                          const failed = st === "failed";
+                          const busy = !done && !failed && st !== "scheduled" && st !== "draft";
+                          return (
+                            <div
                               key={`${p.platform}-${p.account_id}`}
-                              href={p.platform_post_url || "#"}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 underline text-white hover:text-amber-300"
+                              className="flex items-center justify-between gap-2 rounded-lg bg-black/30 px-3 py-1.5 border border-white/[0.07]"
                             >
-                              View on {p.platform}
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
-                          ))}
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`w-2 h-2 rounded-full ${
+                                    done
+                                      ? "bg-emerald-400"
+                                      : failed
+                                      ? "bg-rose-500"
+                                      : "bg-amber-400"
+                                  }`}
+                                />
+                                <span className="font-semibold capitalize text-white">
+                                  {p.platform}
+                                </span>
+                                {busy ? (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-mono text-amber-300">
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                    Processing...
+                                  </span>
+                                ) : done ? (
+                                  <span className="text-[11px] font-mono text-emerald-300">
+                                    Uploaded ✓
+                                  </span>
+                                ) : failed ? (
+                                  <span className="text-[11px] text-rose-300">
+                                    {p.error_message || "Failed"}
+                                  </span>
+                                ) : (
+                                  <span className="text-[11px] font-mono text-zinc-400 capitalize">
+                                    {st}
+                                  </span>
+                                )}
+                              </div>
+
+                              {(() => {
+                                const postUrl = formatSocialPostUrl(p.platform, p.platform_post_url);
+                                return postUrl ? (
+                                  <a
+                                    href={postUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 font-semibold text-emerald-300 hover:text-amber-300 underline"
+                                  >
+                                    Watch
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                ) : null;
+                              })()}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
+
+                    <p className="text-[11px] text-zinc-400">
+                      You can close this modal — the <strong className="text-zinc-200">Publish Inbox</strong> bell in the top bar tracks slower uploads (like YouTube) and notifies you with the live link as soon as they finish.
+                    </p>
                   </div>
                 )}
 
@@ -756,8 +932,10 @@ export default function PublishSocialModal({
                       >
                         <div className="flex items-center justify-between gap-1">
                           <span
-                            className="w-2.5 h-2.5 rounded-full"
-                            style={{ backgroundColor: p.color }}
+                            className={`w-2.5 h-2.5 rounded-full ${
+                              linkedCount > 0 ? "bg-emerald-400" : "bg-rose-500"
+                            }`}
+                            title={linkedCount > 0 ? "Connected" : "Not connected"}
                           />
                           {connectingPlatform === p.id ? (
                             <Loader2 className="w-3 h-3 animate-spin text-amber-400" />
@@ -805,19 +983,17 @@ export default function PublishSocialModal({
                             />
                           ) : (
                             <span
-                              className="w-2.5 h-2.5 rounded-full shrink-0"
-                              style={{
-                                backgroundColor: PLATFORM_COLORS[acc.platform] || "#F5C518",
-                              }}
+                              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                                acc.is_active !== false ? "bg-emerald-400" : "bg-rose-500"
+                              }`}
                             />
                           )}
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
                               <span
-                                className="w-1.5 h-1.5 rounded-full shrink-0"
-                                style={{
-                                  backgroundColor: PLATFORM_COLORS[acc.platform] || "#F5C518",
-                                }}
+                                className={`w-2 h-2 rounded-full shrink-0 ${
+                                  acc.is_active !== false ? "bg-emerald-400" : "bg-rose-500"
+                                }`}
                               />
                               <p className="text-xs font-semibold text-white truncate">
                                 {acc.display_name || acc.username}
@@ -899,18 +1075,21 @@ export default function PublishSocialModal({
                         <div className="flex items-center gap-1.5 shrink-0">
                           {post.platforms
                             ?.filter((pl) => pl.platform_post_url)
-                            .map((pl) => (
-                              <a
-                                key={pl.platform_post_url}
-                                href={pl.platform_post_url || "#"}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.12] text-zinc-300 hover:text-white"
-                                title={`Open on ${pl.platform}`}
-                              >
-                                <ExternalLink className="w-3.5 h-3.5" />
-                              </a>
-                            ))}
+                            .map((pl) => {
+                              const postUrl = formatSocialPostUrl(pl.platform, pl.platform_post_url) || "#";
+                              return (
+                                <a
+                                  key={`${pl.platform}:${postUrl}`}
+                                  href={postUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.12] text-zinc-300 hover:text-white"
+                                  title={`Open on ${pl.platform}`}
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                </a>
+                              );
+                            })}
                           <button
                             type="button"
                             disabled={deletingId === post.id}

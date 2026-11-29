@@ -6,9 +6,12 @@ import {
   ArrowUpRight,
   BookOpen,
   Calendar,
+  ExternalLink,
+  Flame,
   Loader2,
   Maximize2,
   Move,
+  Radar,
   RefreshCw,
   Save,
   Sparkles,
@@ -23,11 +26,13 @@ import {
   GraphNode,
   KnowledgeGraphPayload,
   generateScheduleItemApi,
+  refreshBrandCompetitorsApi,
   regenerateComponentApi,
   updateWikiPageApi,
   upsertPillarApi,
   upsertScheduleItemApi,
 } from "../../lib/fab16Api";
+import { normalizeHex } from "../../lib/brandTheme";
 
 interface KnowledgeGraphSectionProps {
   brand: BrandBrain;
@@ -37,6 +42,7 @@ interface KnowledgeGraphSectionProps {
   onUpdated: (b: BrandBrain) => void;
   onJumpToWiki: (wikiId: string) => void;
   onJumpToSchedule: (scheduleId: string) => void;
+  onJumpToCompetitors?: () => void;
 }
 
 function buildOrganicPositions(nodes: GraphNode[]): Record<string, { x: number; y: number }> {
@@ -108,8 +114,15 @@ export default function KnowledgeGraphSection({
   onUpdated,
   onJumpToWiki,
   onJumpToSchedule,
+  onJumpToCompetitors,
 }: KnowledgeGraphSectionProps) {
-  const [viewMode, setViewMode] = useState<"network" | "structured">("network");
+  const [viewMode, setViewMode] = useState<
+    "network" | "structured" | "competitors" | "channels" | "coverage"
+  >("network");
+  const [selectedCompId, setSelectedCompId] = useState<string | null>(
+    brand.competitors[0]?.id || null
+  );
+  const [scanningComp, setScanningComp] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
 
@@ -135,8 +148,10 @@ export default function KnowledgeGraphSection({
   const [saving, setSaving] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  const accentHex =
-    brand.tokens.colors.find((c) => c.role === "accent")?.hex || "#F5C518";
+  const accentHex = normalizeHex(
+    brand.tokens.colors.find((c) => c.role === "accent")?.hex,
+    "#F5C518"
+  );
 
   // Initialize draggable coordinates whenever node list changes
   useEffect(() => {
@@ -349,29 +364,34 @@ export default function KnowledgeGraphSection({
       <div className="rounded-2xl bg-[#0E1118] border border-white/[0.08] p-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           {/* Segmented View Toggle */}
-          <div className="inline-flex rounded-full bg-black/55 border border-white/[0.09] p-1 text-xs">
-            <button
-              type="button"
-              onClick={() => setViewMode("network")}
-              className={`px-4 py-1 rounded-full font-semibold transition cursor-pointer ${
-                viewMode === "network"
-                  ? "bg-white/[0.15] text-white"
-                  : "text-zinc-500 hover:text-zinc-200"
-              }`}
-            >
-              Network
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode("structured")}
-              className={`px-4 py-1 rounded-full font-semibold transition cursor-pointer ${
-                viewMode === "structured"
-                  ? "bg-white/[0.15] text-white"
-                  : "text-zinc-500 hover:text-zinc-200"
-              }`}
-            >
-              Structured
-            </button>
+          <div className="inline-flex flex-wrap rounded-full bg-black/55 border border-white/[0.09] p-1 text-xs">
+            {(
+              [
+                { id: "network", label: "Network" },
+                { id: "structured", label: "Structured" },
+                { id: "competitors", label: "Competitors" },
+                { id: "channels", label: "Channels" },
+                { id: "coverage", label: "Coverage Matrix" },
+              ] as const
+            ).map((v) => (
+              <button
+                key={v.id}
+                type="button"
+                onClick={() => {
+                  setViewMode(v.id);
+                  if (v.id !== "network" && v.id !== "structured") {
+                    setSelectedNodeId(null);
+                  }
+                }}
+                className={`px-3.5 py-1 rounded-full font-semibold transition cursor-pointer ${
+                  viewMode === v.id
+                    ? "bg-white/[0.15] text-white"
+                    : "text-zinc-500 hover:text-zinc-200"
+                }`}
+              >
+                {v.label}
+              </button>
+            ))}
           </div>
 
           <div className="flex items-center gap-2 text-[11px] font-mono text-zinc-400">
@@ -391,6 +411,12 @@ export default function KnowledgeGraphSection({
                 <Move className="w-3 h-3" />
                 {viewMode === "network"
                   ? "Drag any node · click to inspect"
+                  : viewMode === "competitors"
+                  ? "Competitors → Counter-Angles → Schedule"
+                  : viewMode === "channels"
+                  ? "Audiences → Pillars → Channel Output"
+                  : viewMode === "coverage"
+                  ? "Spot content pillar × channel gaps"
                   : "Click tag to highlight schedules"}
               </span>
             )}
@@ -610,7 +636,7 @@ export default function KnowledgeGraphSection({
                 })}
               </div>
             </div>
-          ) : (
+          ) : viewMode === "structured" ? (
             /* VIEW 2: CLEAR 3-COLUMN STRUCTURED GRAPH */
             <div className="overflow-x-auto">
               <div
@@ -710,6 +736,581 @@ export default function KnowledgeGraphSection({
                     </button>
                   );
                 })}
+              </div>
+            </div>
+          ) : viewMode === "competitors" ? (
+            /* VIEW 3: COMPETITOR BATTLEMAP GRAPH (Competitors -> Our Counter-Angles -> Scheduled Counter-Plays) */
+            <div className="p-6 space-y-5 min-h-[560px]">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Radar className="w-4 h-4 text-cyan-400" />
+                  <h3 className="text-sm font-bold text-white">
+                    Competitive Intelligence Graph
+                  </h3>
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-cyan-400/12 border border-cyan-400/30 text-[10px] font-mono text-cyan-300">
+                    <span className="w-1.5 h-1.5 rounded-full bg-cyan-400" />
+                    Scanned with Tavily
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {onJumpToCompetitors && (
+                    <button
+                      type="button"
+                      onClick={onJumpToCompetitors}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.09] text-xs font-semibold text-zinc-200 cursor-pointer"
+                    >
+                      <span>Full Competitor Tab</span>
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={scanningComp}
+                    onClick={async () => {
+                      setScanningComp(true);
+                      try {
+                        const updated = await refreshBrandCompetitorsApi(brand.id);
+                        onUpdated(updated);
+                        if (updated.competitors[0]) setSelectedCompId(updated.competitors[0].id);
+                      } finally {
+                        setScanningComp(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-zinc-950 font-bold text-xs cursor-pointer disabled:opacity-50"
+                  >
+                    {scanningComp ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>{scanningComp ? "Scanning..." : "Refresh via Tavily"}</span>
+                  </button>
+                </div>
+              </div>
+
+              {brand.competitors.length === 0 ? (
+                <div className="py-20 text-center space-y-3">
+                  <Radar className="w-8 h-8 text-cyan-400 mx-auto" />
+                  <p className="text-sm font-bold text-white">No competitors mapped yet</p>
+                  <p className="text-xs text-zinc-400 max-w-md mx-auto">
+                    Run a thorough Tavily web scan to populate this competitive battlemap with rivals,
+                    their popular posts, and your brand&apos;s counter-moves.
+                  </p>
+                </div>
+              ) : (
+                (() => {
+                  const comps = brand.competitors;
+                  const activeComp =
+                    comps.find((c) => c.id === selectedCompId) || comps[0];
+                  const counterSchedules = brand.schedule.filter(
+                    (s) =>
+                      Boolean(s.competitive_edge) ||
+                      s.tags.some((t) =>
+                        ["competitors", "benchmarks", "anti-hype"].includes(t.toLowerCase())
+                      )
+                  );
+                  const displaySchedules = (
+                    counterSchedules.length > 0 ? counterSchedules : brand.schedule
+                  ).slice(0, 6);
+
+                  const rowCount = Math.max(comps.length, displaySchedules.length, 3);
+                  const svgH = Math.max(420, 76 + rowCount * 92);
+                  const colW = 285;
+                  const colX = [28, 368, 708];
+                  const cardH = 74;
+
+                  const leftPos = comps.map((c, i) => ({
+                    item: c,
+                    x: colX[0],
+                    y: 54 + i * Math.max(88, (svgH - 96) / Math.max(comps.length, 1)),
+                  }));
+                  const midPos = comps.map((c, i) => ({
+                    item: c,
+                    x: colX[1],
+                    y: 54 + i * Math.max(88, (svgH - 96) / Math.max(comps.length, 1)),
+                  }));
+                  const rightPos = displaySchedules.map((s, i) => ({
+                    item: s,
+                    x: colX[2],
+                    y: 54 + i * Math.max(84, (svgH - 96) / Math.max(displaySchedules.length, 1)),
+                  }));
+
+                  return (
+                    <div className="space-y-4">
+                      <div className="overflow-x-auto">
+                        <div
+                          className="relative mx-auto"
+                          style={{ width: "1020px", height: `${svgH}px` }}
+                        >
+                          <div className="absolute top-3 left-[28px] text-[10px] font-mono uppercase tracking-[0.18em] text-rose-400">
+                            Competitors &amp; Clichés
+                          </div>
+                          <div className="absolute top-3 left-[368px] text-[10px] font-mono uppercase tracking-[0.18em] text-emerald-400">
+                            {brand.name} Counter-Moves
+                          </div>
+                          <div className="absolute top-3 left-[708px] text-[10px] font-mono uppercase tracking-[0.18em] text-amber-400">
+                            Scheduled Counter-Plays
+                          </div>
+
+                          <svg
+                            width={1020}
+                            height={svgH}
+                            className="absolute inset-0 pointer-events-none"
+                          >
+                            {leftPos.map((lp, i) => {
+                              const mp = midPos[i];
+                              const lit = activeComp.id === lp.item.id;
+                              const x1 = lp.x + colW;
+                              const y1 = lp.y + cardH / 2;
+                              const x2 = mp.x;
+                              const y2 = mp.y + cardH / 2;
+                              return (
+                                <path
+                                  key={`cm-${lp.item.id}`}
+                                  d={`M ${x1} ${y1} C ${x1 + 35} ${y1}, ${x2 - 35} ${y2}, ${x2} ${y2}`}
+                                  fill="none"
+                                  stroke={lit ? "#34D399" : "rgba(255,255,255,0.22)"}
+                                  strokeWidth={lit ? 2.4 : 1.2}
+                                  strokeOpacity={lit ? 0.95 : 0.35}
+                                />
+                              );
+                            })}
+                            {midPos.map((mp, mIdx) =>
+                              rightPos.map((rp, rIdx) => {
+                                const edgeText = `${rp.item.competitive_edge || ""} ${rp.item.title}`.toLowerCase();
+                                const directMatch = edgeText.includes(
+                                  mp.item.name.toLowerCase().split(" ")[0]
+                                );
+                                const fallbackMatch = rIdx % Math.max(midPos.length, 1) === mIdx;
+                                if (!directMatch && !fallbackMatch) return null;
+                                const lit = activeComp.id === mp.item.id;
+                                const x1 = mp.x + colW;
+                                const y1 = mp.y + cardH / 2;
+                                const x2 = rp.x;
+                                const y2 = rp.y + cardH / 2;
+                                return (
+                                  <path
+                                    key={`ms-${mp.item.id}-${rp.item.id}`}
+                                    d={`M ${x1} ${y1} C ${x1 + 40} ${y1}, ${x2 - 40} ${y2}, ${x2} ${y2}`}
+                                    fill="none"
+                                    stroke={lit ? "#F5C518" : "rgba(255,255,255,0.16)"}
+                                    strokeWidth={lit ? 2.2 : 1}
+                                    strokeOpacity={lit ? 0.9 : 0.25}
+                                  />
+                                );
+                              })
+                            )}
+                          </svg>
+
+                          {/* Left Column: Competitor Nodes */}
+                          {leftPos.map(({ item: c, x, y }) => {
+                            const isSel = activeComp.id === c.id;
+                            return (
+                              <button
+                                key={c.id}
+                                type="button"
+                                onClick={() => setSelectedCompId(c.id)}
+                                className="absolute text-left rounded-2xl px-3.5 py-2.5 border transition cursor-pointer flex flex-col justify-between"
+                                style={{
+                                  left: `${x}px`,
+                                  top: `${y}px`,
+                                  width: `${colW}px`,
+                                  height: `${cardH}px`,
+                                  backgroundColor: isSel ? "#1C141A" : "#11151E",
+                                  borderColor: isSel
+                                    ? "#FB7185"
+                                    : "rgba(244,63,94,0.28)",
+                                }}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-bold text-white truncate">
+                                    {c.name}
+                                  </span>
+                                  <span className="text-[10px] font-mono text-amber-300 shrink-0">
+                                    {c.popular_posts?.length || 0} posts
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-rose-200/80 line-clamp-2 leading-snug">
+                                  Cliché: {c.category_cliche}
+                                </p>
+                              </button>
+                            );
+                          })}
+
+                          {/* Center Column: Our Counter-Move Nodes */}
+                          {midPos.map(({ item: c, x, y }) => {
+                            const isSel = activeComp.id === c.id;
+                            return (
+                              <button
+                                key={`counter-${c.id}`}
+                                type="button"
+                                onClick={() => setSelectedCompId(c.id)}
+                                className="absolute text-left rounded-2xl px-3.5 py-2.5 border transition cursor-pointer flex flex-col justify-between"
+                                style={{
+                                  left: `${x}px`,
+                                  top: `${y}px`,
+                                  width: `${colW}px`,
+                                  height: `${cardH}px`,
+                                  backgroundColor: isSel ? "#101E19" : "#11151E",
+                                  borderColor: isSel
+                                    ? "#34D399"
+                                    : "rgba(52,211,153,0.28)",
+                                }}
+                              >
+                                <span className="text-[9px] font-mono uppercase text-emerald-400">
+                                  Counter vs {c.name}
+                                </span>
+                                <p className="text-[11px] text-emerald-100 line-clamp-2 leading-snug">
+                                  {c.our_counter_angle}
+                                </p>
+                              </button>
+                            );
+                          })}
+
+                          {/* Right Column: Scheduled Counter-Play Posts */}
+                          {rightPos.map(({ item: sc, x, y }) => {
+                            const cm = CHANNEL_META[sc.channel];
+                            return (
+                              <button
+                                key={`sc-${sc.id}`}
+                                type="button"
+                                onClick={() => onJumpToSchedule(sc.id)}
+                                className="absolute text-left rounded-2xl px-3.5 py-2.5 border border-white/[0.1] hover:border-amber-400/60 bg-[#11151E] transition cursor-pointer flex flex-col justify-between"
+                                style={{
+                                  left: `${x}px`,
+                                  top: `${y}px`,
+                                  width: `${colW}px`,
+                                  height: `${cardH}px`,
+                                }}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span
+                                    className="text-[9px] font-mono uppercase font-bold"
+                                    style={{ color: cm.color }}
+                                  >
+                                    {cm.label} · {sc.date_label}
+                                  </span>
+                                  <ArrowUpRight className="w-3 h-3 text-zinc-500" />
+                                </div>
+                                <p className="text-xs font-semibold text-white truncate">
+                                  {sc.title}
+                                </p>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Selected Competitor Popular Posts Drawer */}
+                      {activeComp && (
+                        <div className="rounded-2xl bg-black/40 border border-white/[0.08] p-4 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <Flame className="w-3.5 h-3.5 text-amber-400" />
+                              <span className="text-xs font-bold text-white">
+                                {activeComp.name} — Summary &amp; Popular Posts
+                              </span>
+                            </div>
+                            {activeComp.url && (
+                              <a
+                                href={activeComp.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] font-mono text-cyan-300 hover:underline"
+                              >
+                                Visit site <ExternalLink className="w-3 h-3" />
+                              </a>
+                            )}
+                          </div>
+                          <p className="text-xs text-zinc-300">
+                            {activeComp.summary || activeComp.positioning}
+                          </p>
+                          {activeComp.popular_posts && activeComp.popular_posts.length > 0 ? (
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                              {activeComp.popular_posts.map((pp, idx) => (
+                                <div
+                                  key={idx}
+                                  className="rounded-xl bg-[#11151E] border border-white/[0.07] p-3 space-y-1.5"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[10px] font-mono text-amber-300 uppercase">
+                                      {pp.platform}
+                                    </span>
+                                    {pp.url && (
+                                      <a
+                                        href={pp.url}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="text-[10px] font-mono text-cyan-300 hover:underline inline-flex items-center gap-0.5"
+                                      >
+                                        Link <ExternalLink className="w-2.5 h-2.5" />
+                                      </a>
+                                    )}
+                                  </div>
+                                  <p className="text-xs font-semibold text-white leading-snug">
+                                    {pp.title}
+                                  </p>
+                                  {pp.our_spin && (
+                                    <p className="text-[11px] text-emerald-300/90 leading-snug">
+                                      Spin: {pp.our_spin}
+                                    </p>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-xs text-zinc-500">
+                              Click &ldquo;Refresh via Tavily&rdquo; above to pull popular posts for{" "}
+                              {activeComp.name}.
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()
+              )}
+            </div>
+          ) : viewMode === "channels" ? (
+            /* VIEW 4: CHANNEL & AUDIENCE FLOW (Audiences -> Content Pillars -> Channels & Production Progress) */
+            <div className="p-6 space-y-5 min-h-[540px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-white">
+                    Channel Distribution &amp; Audience Flow
+                  </h3>
+                  <p className="text-xs text-zinc-400">
+                    Track how each audience and narrative pillar converts into scheduled &amp; generated assets across channels.
+                  </p>
+                </div>
+                <span className="text-[11px] font-mono text-zinc-400">
+                  {brand.schedule.filter((s) => s.draft).length}/{brand.schedule.length} items generated
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                {/* Col 1: Audiences */}
+                <div className="space-y-2.5">
+                  <span className="text-[10px] font-mono uppercase tracking-[0.18em] text-zinc-500">
+                    Audiences ({brand.audiences.length})
+                  </span>
+                  {brand.audiences.map((aud) => {
+                    const count = brand.schedule.filter((s) => s.audience_id === aud.id).length;
+                    return (
+                      <div
+                        key={aud.id}
+                        className="rounded-2xl bg-[#11151E] border border-white/[0.08] p-4 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-white">{aud.name}</span>
+                          <span className="text-[10px] font-mono text-amber-300">
+                            {count} posts
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-zinc-400">{aud.role}</p>
+                        <div className="flex flex-wrap gap-1 pt-1">
+                          {aud.where_they_hang_out.slice(0, 3).map((w) => (
+                            <span
+                              key={w}
+                              className="px-2 py-0.5 rounded bg-white/[0.05] text-[10px] font-mono text-zinc-300"
+                            >
+                              {w}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Col 2: Content Pillars */}
+                <div className="space-y-2.5">
+                  <span className="text-[10px] font-mono uppercase tracking-[0.18em] text-zinc-500">
+                    Content Pillars ({brand.pillars.length})
+                  </span>
+                  {brand.pillars.map((pil) => {
+                    const items = brand.schedule.filter((s) => s.pillar_id === pil.id);
+                    const done = items.filter((s) => Boolean(s.draft)).length;
+                    const pct = items.length ? Math.round((done / items.length) * 100) : 0;
+                    return (
+                      <div
+                        key={pil.id}
+                        className="rounded-2xl bg-[#11151E] border border-white/[0.08] p-4 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-white">{pil.name}</span>
+                          <span className="text-[10px] font-mono text-emerald-300">
+                            {done}/{items.length} done
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-zinc-400 line-clamp-2">{pil.thesis}</p>
+                        <div className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden">
+                          <div
+                            className="h-full rounded-full transition-all"
+                            style={{ width: `${Math.max(8, pct)}%`, backgroundColor: accentHex }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Col 3: Channels Output */}
+                <div className="space-y-2.5">
+                  <span className="text-[10px] font-mono uppercase tracking-[0.18em] text-zinc-500">
+                    Channel Mix
+                  </span>
+                  {(
+                    ["vectorreel", "ig_carousel", "x_thread", "reddit", "linkedin", "article"] as ContentChannel[]
+                  ).map((ch) => {
+                    const cm = CHANNEL_META[ch];
+                    const items = brand.schedule.filter((s) => s.channel === ch);
+                    const done = items.filter((s) => Boolean(s.draft)).length;
+                    return (
+                      <div
+                        key={ch}
+                        className="rounded-2xl bg-[#11151E] border border-white/[0.08] p-4 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className="text-xs font-bold"
+                            style={{ color: cm.color }}
+                          >
+                            {cm.label}
+                          </span>
+                          <span className="text-[11px] font-mono text-zinc-300">
+                            {done} generated / {items.length} planned
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {items.length === 0 ? (
+                            <span className="text-[11px] text-zinc-600">No items scheduled yet</span>
+                          ) : (
+                            items.slice(0, 4).map((it) => (
+                              <button
+                                key={it.id}
+                                type="button"
+                                onClick={() => onJumpToSchedule(it.id)}
+                                className={`px-2 py-1 rounded-lg text-[10px] border truncate max-w-[180px] cursor-pointer transition ${
+                                  it.draft
+                                    ? "bg-emerald-500/12 border-emerald-400/30 text-emerald-200"
+                                    : "bg-black/35 border-white/[0.08] text-zinc-300 hover:border-amber-400/50"
+                                }`}
+                              >
+                                {it.title}
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          ) : (
+            /* VIEW 5: PILLAR × CHANNEL STRATEGY COVERAGE MATRIX (Instantly highlights content gaps!) */
+            <div className="p-6 space-y-5 min-h-[500px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-white">
+                    Strategy Coverage Matrix (Pillars × Channels)
+                  </h3>
+                  <p className="text-xs text-zinc-400">
+                    Spot empty cells where a narrative pillar has zero content on a channel. Click any scheduled post to jump straight into it.
+                  </p>
+                </div>
+                <div className="flex items-center gap-3 text-[10px] font-mono text-zinc-400">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded bg-emerald-400/30 border border-emerald-400/50" />
+                    Generated
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded bg-amber-400/20 border border-amber-400/40" />
+                    Planned
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded bg-white/[0.03] border border-dashed border-white/15" />
+                    Gap
+                  </span>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full border-separate border-spacing-2 text-left">
+                  <thead>
+                    <tr>
+                      <th className="text-[10px] font-mono uppercase text-zinc-500 pb-1 pl-2 w-56">
+                        Content Pillar
+                      </th>
+                      {(
+                        ["vectorreel", "ig_carousel", "x_thread", "reddit", "linkedin", "article"] as ContentChannel[]
+                      ).map((ch) => (
+                        <th
+                          key={ch}
+                          className="text-[11px] font-mono font-bold pb-1 text-center"
+                          style={{ color: CHANNEL_META[ch].color }}
+                        >
+                          {CHANNEL_META[ch].label}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {brand.pillars.map((pil) => (
+                      <tr key={pil.id}>
+                        <td className="rounded-xl bg-[#11151E] border border-white/[0.08] p-3 align-top">
+                          <p className="text-xs font-bold text-white">{pil.name}</p>
+                          <p className="text-[10px] text-zinc-500 line-clamp-2 mt-0.5">
+                            {pil.thesis}
+                          </p>
+                        </td>
+                        {(
+                          ["vectorreel", "ig_carousel", "x_thread", "reddit", "linkedin", "article"] as ContentChannel[]
+                        ).map((ch) => {
+                          const cellItems = brand.schedule.filter(
+                            (s) => s.pillar_id === pil.id && s.channel === ch
+                          );
+                          const hasGen = cellItems.some((s) => Boolean(s.draft));
+                          return (
+                            <td
+                              key={`${pil.id}-${ch}`}
+                              className={`rounded-xl p-2.5 align-top border min-w-[140px] ${
+                                cellItems.length === 0
+                                  ? "bg-white/[0.015] border-dashed border-white/[0.08]"
+                                  : hasGen
+                                  ? "bg-emerald-500/[0.07] border-emerald-400/30"
+                                  : "bg-amber-400/[0.06] border-amber-400/25"
+                              }`}
+                            >
+                              {cellItems.length === 0 ? (
+                                <div className="h-full min-h-[54px] flex items-center justify-center text-[10px] font-mono text-zinc-600">
+                                  Gap
+                                </div>
+                              ) : (
+                                <div className="space-y-1.5">
+                                  {cellItems.map((it) => (
+                                    <button
+                                      key={it.id}
+                                      type="button"
+                                      onClick={() => onJumpToSchedule(it.id)}
+                                      className="w-full text-left rounded-lg bg-black/40 hover:bg-black/65 px-2 py-1.5 text-[11px] text-zinc-100 leading-snug transition cursor-pointer"
+                                    >
+                                      <span className="font-mono text-[9px] text-zinc-400 block">
+                                        {it.date_label} {it.draft ? "· ✓" : ""}
+                                      </span>
+                                      <span className="line-clamp-2">{it.title}</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}

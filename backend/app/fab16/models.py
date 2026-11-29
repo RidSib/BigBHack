@@ -1,12 +1,24 @@
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+def _normalize_hex_color(value: Any, default: str = "#F5C518") -> str:
+    if not isinstance(value, str):
+        return default
+    raw = value.strip().lstrip("#")
+    if re.fullmatch(r"[0-9a-fA-F]{3}", raw):
+        raw = "".join(ch * 2 for ch in raw)
+    if re.fullmatch(r"[0-9a-fA-F]{6}", raw):
+        return f"#{raw.upper()}"
+    return default
 
 
 SectionStatus = Literal["pending", "generating", "needs_review", "ready", "error"]
 WikiLayer = Literal["identity", "strategy", "memory", "sources"]
-ContentChannel = Literal["vectorreel", "x_thread", "linkedin", "reddit", "article"]
+ContentChannel = Literal["vectorreel", "ig_carousel", "linkedin_carousel", "x_thread", "linkedin", "reddit", "article"]
 ContentStatus = Literal["planned", "generating", "drafted", "brand_checked", "ready", "stale"]
 EscalationLevel = Literal["auto_pass", "auto_fixable", "needs_human_taste"]
 MoodId = Literal["curious", "cinematic", "witty", "conversational", "bold"]
@@ -33,6 +45,11 @@ class ColorRole(BaseModel):
     role: Literal["canvas", "surface", "ink", "muted", "accent", "secondary", "border"] = "accent"
     hex: str
     usage: str = ""
+
+    @field_validator("hex", mode="before")
+    @classmethod
+    def _ensure_hash_hex(cls, v: Any) -> str:
+        return _normalize_hex_color(v)
 
 
 class TypographySpec(BaseModel):
@@ -94,6 +111,7 @@ class TriageFinding(BaseModel):
 
 class BrandTokens(BaseModel):
     logo_mark_text: str = ""
+    logo_url: str | None = None
     logo_svg: str | None = None
     tagline: str = ""
     positioning: str = ""
@@ -196,6 +214,7 @@ class GeneratedDraft(BaseModel):
     hashtags: list[str] = Field(default_factory=list)
     dna_trace: list[str] = Field(default_factory=list)  # explicit rules/tokens applied
     reel_id: str | None = None  # linked VectorReel ID when channel == "vectorreel"
+    carousel_id: str | None = None  # linked CarouselProject ID when channel == "ig_carousel"
     generated_at: str = ""
 
 
@@ -203,9 +222,14 @@ class ScheduledContentItem(BaseModel):
     id: str  # e.g. "sched:01"
     week: int = 1
     day_label: str = "Mon"
-    month_day: int = 1  # 1..28 day slot for Month/Week calendar grid
+    month_day: int = 1  # 1..28 day slot (legacy fallback)
     date_label: str = "Day 1"
+    scheduled_date: str | None = None  # YYYY-MM-DD real calendar date
+    scheduled_time: str = ""  # HH:MM (24h local time)
+    timezone: str = "Europe/Berlin"
     channel: ContentChannel = "x_thread"
+    target_platform: str | None = None
+    campaign_name: str | None = None
     title: str
     pillar_id: str = ""
     audience_id: str = ""
@@ -222,15 +246,34 @@ class ScheduledContentItem(BaseModel):
     stale_reason: str | None = None
     draft: GeneratedDraft | None = None
     brand_fit: BrandFitVerdict | None = None
+    auto_posted_zernio_id: str | None = None
+    auto_posted_at: str | None = None
+    auto_posted_scheduled_for: str | None = None
+    auto_posted_platforms: list[str] = Field(default_factory=list)
+    include_outro: bool = False
+    outro_cta: str = ""
+
+
+class CompetitorPopularPost(BaseModel):
+    title: str
+    platform: str = "Web"
+    url: str | None = None
+    engagement_note: str = ""
+    why_it_worked: str = ""
+    our_spin: str = ""
 
 
 class CompetitorProfile(BaseModel):
     id: str
     name: str
     url: str | None = None
+    summary: str = ""
     positioning: str = ""
     winning_formats: list[str] = Field(default_factory=list)
     best_content_angles: list[str] = Field(default_factory=list)
+    popular_posts: list[CompetitorPopularPost] = Field(default_factory=list)
+    strengths: list[str] = Field(default_factory=list)
+    weaknesses: list[str] = Field(default_factory=list)
     category_cliche: str = ""
     our_counter_angle: str = ""
     source_urls: list[str] = Field(default_factory=list)
@@ -280,6 +323,8 @@ class BrandBrain(BaseModel):
     id: str
     slug: str
     name: str
+    owner_id: str | None = None
+    org_id: str | None = None
     domain_url: str | None = None
     category: str = ""
     created_at: str
@@ -297,6 +342,10 @@ class BrandBrain(BaseModel):
     pillars: list[ContentPillar] = Field(default_factory=list)
     channels: list[ChannelPlaybook] = Field(default_factory=list)
     competitors: list[CompetitorProfile] = Field(default_factory=list)
+    competitor_summary: str = ""
+    competitor_scanned_at: str | None = None
+    competitor_sources_count: int = 0
+    auto_post_enabled: bool = False
     schedule: list[ScheduledContentItem] = Field(default_factory=list)
     exemplars: list[Exemplar] = Field(default_factory=list)
     sources: list[BrandSource] = Field(default_factory=list)
@@ -398,7 +447,7 @@ class BrandBlueprint(BaseModel):
     tokens: BrandTokens
     planned_pillars: list[BlueprintPillarPreview] = Field(default_factory=list)
     selected_channels: list[ContentChannel] = Field(
-        default_factory=lambda: ["vectorreel", "x_thread", "linkedin", "reddit", "article"]
+        default_factory=lambda: ["vectorreel", "ig_carousel", "x_thread", "linkedin", "reddit", "article"]
     )
     preview_angles: list[BlueprintAnglePreview] = Field(default_factory=list)
     competitors: list[CompetitorProfile] = Field(default_factory=list)
@@ -425,7 +474,7 @@ class BlueprintDraftRequest(BaseModel):
     url: str | None = None
     answers: dict[str, Any] = Field(default_factory=dict)
     selected_channels: list[ContentChannel] = Field(
-        default_factory=lambda: ["vectorreel", "x_thread", "linkedin", "reddit", "article"]
+        default_factory=lambda: ["vectorreel", "ig_carousel", "x_thread", "linkedin", "reddit", "article"]
     )
 
 
@@ -440,13 +489,14 @@ class CreateBrandRequest(BaseModel):
     url: str | None = None
     answers: dict[str, Any] = Field(default_factory=dict)
     selected_channels: list[ContentChannel] = Field(
-        default_factory=lambda: ["vectorreel", "x_thread", "linkedin", "reddit", "article"]
+        default_factory=lambda: ["vectorreel", "ig_carousel", "x_thread", "linkedin", "reddit", "article"]
     )
     approved_blueprint: BrandBlueprint | None = None
 
 
 class UpdateIdentityRequest(BaseModel):
     name: str | None = None
+    logo_url: str | None = None
     tagline: str | None = None
     positioning: str | None = None
     one_liner: str | None = None
@@ -511,7 +561,12 @@ class UpsertScheduleItemRequest(BaseModel):
     day_label: str = "Mon"
     month_day: int | None = None
     date_label: str = "Day 1"
+    scheduled_date: str | None = None
+    scheduled_time: str | None = None
+    timezone: str | None = None
     channel: ContentChannel = "x_thread"
+    target_platform: str | None = None
+    campaign_name: str | None = None
     title: str
     pillar_id: str = ""
     audience_id: str = ""
@@ -525,6 +580,33 @@ class UpsertScheduleItemRequest(BaseModel):
     tags: list[str] = Field(default_factory=list)
     wiki_links: list[str] = Field(default_factory=list)
     status: ContentStatus | None = None
+    include_outro: bool | None = None
+    outro_cta: str | None = None
+
+
+class CreateCampaignRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    goal: str = Field(default="", max_length=1200)
+    start_date: str = Field(..., min_length=8, max_length=20)
+    duration_days: int = Field(default=14, ge=2, le=60)
+    channels: list[ContentChannel] = Field(default_factory=lambda: ["vectorreel", "ig_carousel", "linkedin_carousel"])
+    target_platforms: list[str] = Field(default_factory=list)
+    cadence: Literal["light", "balanced", "intensive"] = "balanced"
+    posts_count: int | None = Field(default=None, ge=2, le=28)
+    outro_mode: Literal["smart", "all", "none"] = "smart"
+    outro_cta: str = ""
+    clear_overlapping: bool = False
+    timezone: str = "Europe/Berlin"
+
+
+class ToggleItemOutroRequest(BaseModel):
+    include_outro: bool
+    outro_cta: str | None = None
+
+
+class ToggleAutoPostRequest(BaseModel):
+    enabled: bool
+    timezone: str = "Europe/Berlin"
 
 
 class JudgeContentRequest(BaseModel):

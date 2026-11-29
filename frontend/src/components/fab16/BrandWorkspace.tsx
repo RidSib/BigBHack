@@ -1,10 +1,12 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   ArrowUpRight,
+  BarChart3,
   BookOpen,
   Calendar,
   Cpu,
@@ -13,6 +15,7 @@ import {
   Loader2,
   Network,
   Palette,
+  Radar,
   Send,
 } from "lucide-react";
 import {
@@ -22,16 +25,30 @@ import {
   SectionStatus,
   fetchBrandGraph,
 } from "../../lib/fab16Api";
-import { ZernioAccount, fetchZernioStatus } from "../../lib/api";
+import { ZernioAccount, fetchCarouselsApi, fetchZernioStatus } from "../../lib/api";
+import { computeBrandTheme, normalizeHex, rgba } from "../../lib/brandTheme";
 import PublishSocialModal from "../PublishSocialModal";
+import PublishInboxBell from "../PublishInboxBell";
+import AuthHeaderControls from "./AuthHeaderControls";
+import BrandLogo from "./BrandLogo";
 import IdentitySection from "./IdentitySection";
 import WikiSection from "./WikiSection";
 import StrategyScheduleSection from "./StrategyScheduleSection";
 import GeneratedContentSection from "./GeneratedContentSection";
 import KnowledgeGraphSection from "./KnowledgeGraphSection";
+import CompetitorsSection from "./CompetitorsSection";
+import AnalyticsSection from "./AnalyticsSection";
 import ConnectJudgeSection from "./ConnectJudgeSection";
 
-type WorkspaceTab = "schedule" | "generated" | "graph" | "identity" | "wiki" | "connect";
+type WorkspaceTab =
+  | "schedule"
+  | "generated"
+  | "graph"
+  | "identity"
+  | "wiki"
+  | "competitors"
+  | "analytics"
+  | "connect";
 
 interface BrandWorkspaceProps {
   initialBrand: BrandBrain;
@@ -40,14 +57,15 @@ interface BrandWorkspaceProps {
 }
 
 function StatusDot({ status }: { status: SectionStatus }) {
+  if (status === "ready") {
+    return null;
+  }
   if (status === "generating") {
-    return <Loader2 className="w-2.5 h-2.5 animate-spin text-amber-400" />;
+    return <Loader2 className="w-2.5 h-2.5 animate-spin keep-semantic-amber text-amber-400" />;
   }
   const color =
     status === "needs_review"
-      ? "bg-amber-400"
-      : status === "ready"
-      ? "bg-emerald-400"
+      ? "keep-semantic-amber bg-amber-400"
       : status === "error"
       ? "bg-rose-400"
       : "bg-zinc-600";
@@ -59,6 +77,7 @@ export default function BrandWorkspace({
   initialGraph,
   allBrands,
 }: BrandWorkspaceProps) {
+  const router = useRouter();
   const [brand, setBrand] = useState<BrandBrain>(initialBrand);
   const [graph, setGraph] = useState<KnowledgeGraphPayload | null>(initialGraph);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("schedule");
@@ -67,6 +86,9 @@ export default function BrandWorkspace({
   );
   const [activeGraphTag, setActiveGraphTag] = useState<string | null>(null);
   const [focusedScheduleId, setFocusedScheduleId] = useState<string | null>(null);
+  const [focusedCarouselId, setFocusedCarouselId] = useState<string | null>(null);
+  const [newCarouselPlatform, setNewCarouselPlatform] = useState<"instagram" | "linkedin" | null>(null);
+  const [standaloneCarouselCount, setStandaloneCarouselCount] = useState<number>(0);
   const [zernioAccounts, setZernioAccounts] = useState<ZernioAccount[]>([]);
   const [socialsOpen, setSocialsOpen] = useState(false);
 
@@ -74,7 +96,15 @@ export default function BrandWorkspace({
     fetchZernioStatus()
       .then((st) => setZernioAccounts(st.accounts || []))
       .catch(() => {});
-  }, []);
+    fetchCarouselsApi(brand.id, 40)
+      .then((list) => {
+        const linked = new Set(
+          brand.schedule.map((s) => s.draft?.carousel_id).filter(Boolean)
+        );
+        setStandaloneCarouselCount(list.filter((c) => !linked.has(c.id)).length);
+      })
+      .catch(() => {});
+  }, [brand.id, brand.schedule]);
 
   const refreshGraph = useCallback(async (brandId: string) => {
     try {
@@ -108,13 +138,18 @@ export default function BrandWorkspace({
     return () => es.close();
   }, [brand.id, refreshGraph]);
 
-  const accentHex =
-    brand.tokens.colors.find((c) => c.role === "accent")?.hex || "#F5C518";
-  const generatedCount = brand.schedule.filter((s) => s.draft).length;
+  const theme = useMemo(() => computeBrandTheme(brand), [brand]);
+  const generatedCount = brand.schedule.filter(
+    (s) => s.draft && s.status !== "generating"
+  ).length;
   const pendingPatches = brand.pending_patches.filter((p) => p.status === "pending").length;
   const pendingTriage = brand.tokens.triage_findings.filter(
     (t) => t.decision === "pending"
   ).length;
+
+  const hasDeepCompetitors =
+    brand.competitors.length > 0 &&
+    brand.competitors.some((c) => (c.popular_posts?.length || 0) > 0);
 
   const tabs: {
     id: WorkspaceTab;
@@ -135,7 +170,7 @@ export default function BrandWorkspace({
       label: "Generated",
       icon: <LayoutGrid className="w-3.5 h-3.5" />,
       status: "ready",
-      count: generatedCount,
+      count: generatedCount + standaloneCarouselCount,
     },
     {
       id: "graph",
@@ -158,6 +193,19 @@ export default function BrandWorkspace({
       count: brand.wiki_pages.length,
     },
     {
+      id: "competitors",
+      label: "Competitors",
+      icon: <Radar className="w-3.5 h-3.5" />,
+      status: hasDeepCompetitors ? "ready" : "needs_review",
+      count: brand.competitors.length,
+    },
+    {
+      id: "analytics",
+      label: "Analytics",
+      icon: <BarChart3 className="w-3.5 h-3.5" />,
+      status: "ready",
+    },
+    {
       id: "connect",
       label: "MCP & Judge",
       icon: <Cpu className="w-3.5 h-3.5" />,
@@ -167,13 +215,35 @@ export default function BrandWorkspace({
 
   return (
     <div className="min-h-screen bg-[#080A0E] text-zinc-100">
-      {/* Clean Single-Row Minimal Header + Segmented Workspace Rail */}
-      <header className="sticky top-0 z-30 bg-[#080A0E]/90 backdrop-blur-xl border-b border-white/[0.06]">
+      {/* Clean Minimal Top Header: ONLY the top bar carries the brand's logo & signature color coding */}
+      <header
+        className="sticky top-0 z-30 backdrop-blur-xl border-b"
+        style={{
+          backgroundColor: "rgba(9, 11, 16, 0.92)",
+          backgroundImage: `radial-gradient(ellipse 60% 130% at 14% 0%, ${rgba(theme.accent, 0.2)}, transparent 72%)`,
+          borderColor: rgba(theme.accentText, 0.22),
+        }}
+      >
+        {/* Crisp 2px Brand Signature Color Strip */}
+        <div className="h-[2.5px] w-full flex overflow-hidden">
+          {(theme.swatches.length > 0
+            ? theme.swatches.slice(0, 6)
+            : [{ id: "acc", hex: theme.accent, name: "Accent", role: "accent" as const }]
+          ).map((sw) => (
+            <div
+              key={sw.id}
+              className="h-full flex-1"
+              style={{ backgroundColor: sw.hex }}
+              title={`${sw.name} (${sw.hex})`}
+            />
+          ))}
+        </div>
+
         <div className="max-w-7xl mx-auto px-5 h-15 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <Link
               href="/"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] text-xs font-mono text-zinc-300 transition shrink-0"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] text-xs font-mono text-zinc-300 transition shrink-0 border border-white/[0.08]"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span className="font-bold text-white">FAB16</span>
@@ -181,32 +251,77 @@ export default function BrandWorkspace({
 
             <span className="text-zinc-700">/</span>
 
-            <div className="flex items-center gap-2 min-w-0">
-              <span
-                className="w-2.5 h-2.5 rounded-full shrink-0"
-                style={{ backgroundColor: accentHex }}
+            <div className="flex items-center gap-2.5 min-w-0">
+              <BrandLogo
+                key={`${brand.id}-${brand.tokens.logo_url || "none"}`}
+                name={brand.name}
+                logoUrl={brand.tokens.logo_url}
+                logoSvg={brand.tokens.logo_svg}
+                domainUrl={brand.domain_url}
+                accentHex={theme.accent}
+                size="md"
               />
               <h1 className="text-sm font-bold text-white truncate">{brand.name}</h1>
+
+              {/* Subtle Clickable Brand Palette Swatches (click jumps to Identity) */}
+              <button
+                type="button"
+                onClick={() => setActiveTab("identity")}
+                className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-full bg-white/[0.04] border border-white/[0.08] hover:border-white/20 transition cursor-pointer ml-0.5"
+                title="Brand color DNA — click to customize in Identity"
+              >
+                {theme.swatches.slice(0, 5).map((sw) => (
+                  <span
+                    key={sw.id}
+                    className="w-2 h-2 rounded-full ring-1 ring-white/15"
+                    style={{ backgroundColor: sw.hex }}
+                    title={`${sw.name} · ${sw.hex}`}
+                  />
+                ))}
+              </button>
             </div>
 
-            <div className="hidden xl:flex items-center gap-1 ml-3">
-              {allBrands.slice(0, 4).map((b) => (
-                <Link
-                  key={b.id}
-                  href={`/brand/${b.id}`}
-                  className={`px-2 py-1 rounded-lg text-[11px] transition ${
-                    b.id === brand.id
-                      ? "bg-white/[0.1] text-white font-medium"
-                      : "text-zinc-500 hover:text-zinc-200"
-                  }`}
-                >
-                  {b.name}
-                </Link>
-              ))}
+            <div className="hidden xl:flex items-center gap-1 ml-2">
+              {allBrands.slice(0, 4).map((b) => {
+                const bAccent = normalizeHex(
+                  b.tokens.colors.find((c) => c.role === "accent")?.hex,
+                  "#F5C518"
+                );
+                const isCurrent = b.id === brand.id;
+                return (
+                  <Link
+                    key={b.id}
+                    href={`/brand/${b.id}`}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] transition border"
+                    style={
+                      isCurrent
+                        ? {
+                            backgroundColor: rgba(bAccent, 0.16),
+                            borderColor: rgba(theme.accentText, 0.42),
+                            color: "#FFFFFF",
+                            fontWeight: 600,
+                          }
+                        : {
+                            backgroundColor: "transparent",
+                            borderColor: "transparent",
+                            color: "#A1A1AA",
+                          }
+                    }
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: bAccent }}
+                    />
+                    <span>{b.name}</span>
+                  </Link>
+                );
+              })}
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <PublishInboxBell />
+
             <button
               type="button"
               onClick={() => setSocialsOpen(true)}
@@ -219,7 +334,7 @@ export default function BrandWorkspace({
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  zernioAccounts.length > 0 ? "bg-emerald-400" : "bg-amber-400"
+                  zernioAccounts.length > 0 ? "bg-emerald-400" : "bg-rose-500"
                 }`}
               />
               <Send className="w-3 h-3" />
@@ -230,8 +345,14 @@ export default function BrandWorkspace({
               </span>
             </button>
 
-            <div className="inline-flex items-center rounded-xl bg-black/45 border border-white/[0.08] p-0.5 text-xs">
-              <span className="px-2.5 py-1 rounded-lg bg-white text-zinc-950 font-bold">
+            <div className="inline-flex items-center rounded-xl bg-black/45 border border-white/[0.09] p-0.5 text-xs">
+              <span
+                className="px-2.5 py-1 rounded-lg font-bold"
+                style={{
+                  backgroundColor: theme.accent,
+                  color: theme.accentInk,
+                }}
+              >
                 Brand Center
               </span>
               <Link
@@ -244,10 +365,12 @@ export default function BrandWorkspace({
                 <ArrowUpRight className="w-3 h-3 text-zinc-500" />
               </Link>
             </div>
+
+            <AuthHeaderControls />
           </div>
         </div>
 
-        {/* Minimal Section Tabs with Live Creation / Review / Done Indicators */}
+        {/* Minimal Brand-Accented Section Tabs */}
         <div className="max-w-7xl mx-auto px-5 pb-2.5 flex items-center gap-1.5 overflow-x-auto">
           {tabs.map((tab) => {
             const active = activeTab === tab.id;
@@ -255,20 +378,38 @@ export default function BrandWorkspace({
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => {
+                  setActiveTab(tab.id);
+                  if (tab.id === "generated") {
+                    setFocusedCarouselId(null);
+                    setNewCarouselPlatform(null);
+                  }
+                }}
                 className={`shrink-0 inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer ${
                   active
-                    ? "bg-white text-zinc-950 font-semibold"
-                    : "text-zinc-400 hover:text-white hover:bg-white/[0.05]"
+                    ? "font-bold"
+                    : "text-zinc-400 hover:text-white hover:bg-white/[0.06]"
                 }`}
+                style={
+                  active
+                    ? {
+                        backgroundColor: theme.accent,
+                        color: theme.accentInk,
+                        boxShadow: `0 0 18px ${rgba(theme.accent, 0.35)}`,
+                      }
+                    : undefined
+                }
               >
                 {tab.icon}
                 <span>{tab.label}</span>
                 {tab.count !== undefined && (
                   <span
-                    className={`text-[10px] font-mono ${
-                      active ? "text-zinc-600" : "text-zinc-500"
-                    }`}
+                    className="text-[10px] font-mono"
+                    style={
+                      active
+                        ? { color: theme.accentInk, opacity: 0.72 }
+                        : { color: "#71717A" }
+                    }
                   >
                     {tab.count}
                   </span>
@@ -308,7 +449,16 @@ export default function BrandWorkspace({
               setActiveGraphTag(tag);
               setActiveTab("graph");
             }}
-            onJumpToGenerated={() => setActiveTab("generated")}
+            onJumpToGenerated={() => {
+              setFocusedCarouselId(null);
+              setNewCarouselPlatform(null);
+              setActiveTab("generated");
+            }}
+            onOpenCarousel={(cid) => {
+              setFocusedCarouselId(cid);
+              setNewCarouselPlatform(null);
+              setActiveTab("generated");
+            }}
           />
         )}
 
@@ -317,6 +467,14 @@ export default function BrandWorkspace({
             brand={brand}
             onUpdated={handleBrandUpdated}
             onJumpToSchedule={() => setActiveTab("schedule")}
+            activeCarouselId={focusedCarouselId}
+            initialNewCarouselPlatform={newCarouselPlatform}
+            onSelectCarousel={(cid) => {
+              setFocusedCarouselId(cid);
+              if (cid) setNewCarouselPlatform(null);
+            }}
+            onClearNewCarouselPlatform={() => setNewCarouselPlatform(null)}
+            onStandaloneCarouselCountChange={setStandaloneCarouselCount}
           />
         )}
 
@@ -335,6 +493,7 @@ export default function BrandWorkspace({
               setFocusedScheduleId(sid);
               setActiveTab("schedule");
             }}
+            onJumpToCompetitors={() => setActiveTab("competitors")}
           />
         )}
 
@@ -343,6 +502,10 @@ export default function BrandWorkspace({
             key={`${brand.id}-${brand.updated_at}`}
             brand={brand}
             onUpdated={handleBrandUpdated}
+            onDeleted={() => {
+              router.push("/");
+              router.refresh();
+            }}
             onJumpToWiki={(wid) => {
               setSelectedWikiId(wid);
               setActiveTab("wiki");
@@ -364,6 +527,33 @@ export default function BrandWorkspace({
             onJumpToGraphTag={(tag) => {
               setActiveGraphTag(tag);
               setActiveTab("graph");
+            }}
+          />
+        )}
+
+        {activeTab === "competitors" && (
+          <CompetitorsSection
+            brand={brand}
+            onUpdated={handleBrandUpdated}
+            onJumpToWiki={(wid) => {
+              setSelectedWikiId(wid);
+              setActiveTab("wiki");
+            }}
+            onJumpToCarousels={() => {
+              setFocusedCarouselId(null);
+              setNewCarouselPlatform("instagram");
+              setActiveTab("generated");
+            }}
+          />
+        )}
+
+        {activeTab === "analytics" && (
+          <AnalyticsSection
+            brand={brand}
+            onUpdated={handleBrandUpdated}
+            onJumpToWiki={(wid) => {
+              setSelectedWikiId(wid);
+              setActiveTab("wiki");
             }}
           />
         )}

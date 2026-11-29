@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef } from "react";
-import { Scene, ThemeSpec, mediaUrl } from "../lib/api";
+import { Scene, ThemeSpec, VideoFormat, mediaUrl } from "../lib/api";
 
 interface AnimatedVectorStageProps {
   scene: Scene;
@@ -12,6 +12,7 @@ interface AnimatedVectorStageProps {
   sceneDur: number;
   isPlaying: boolean;
   isDarkCanvas: boolean;
+  visualFormat?: VideoFormat;
 }
 
 function clamp01(v: number): number {
@@ -33,15 +34,42 @@ function easeInOutCubic(t: number): number {
   return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
 }
 
+const _STOPWORDS = new Set([
+  "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "and", "or",
+  "from", "by", "as", "is", "are", "small", "large", "big", "modern", "vintage",
+  "sleek", "classic", "bright", "dark", "clean", "isolated", "minimal", "icon",
+  "red", "blue", "yellow", "green", "white", "black", "gold", "golden", "silver",
+]);
+
+function promptsShareSubject(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  const norm = (s: string) =>
+    new Set(
+      s
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length >= 3 && !_STOPWORDS.has(w))
+    );
+  const wa = norm(a);
+  const wb = norm(b);
+  if (wa.size === 0 || wb.size === 0) return false;
+  let shared = 0;
+  wa.forEach((w) => {
+    if (wb.has(w)) shared += 1;
+  });
+  return shared >= 1;
+}
+
 export default function AnimatedVectorStage({
   scene,
   svgText,
-  prevArtUrl,
   theme,
   localTime,
   sceneDur,
   isPlaying,
   isDarkCanvas,
+  visualFormat = "full_bleed",
 }: AnimatedVectorStageProps) {
   const svgHostRef = useRef<HTMLDivElement | null>(null);
   const animItemsRef = useRef<
@@ -236,18 +264,6 @@ export default function AnimatedVectorStage({
     }
   }, [progress, animateLive]);
 
-  const photoWipePct = useMemo(() => {
-    if (!scene.photo_url || !animateLive) return 0;
-    if (progress >= 0.25 && progress <= 0.47) {
-      return easeInOutCubic((progress - 0.25) / 0.22) * 100;
-    }
-    if (progress > 0.47 && progress <= 0.68) return 100;
-    if (progress > 0.68 && progress <= 0.88) {
-      return (1 - easeInOutCubic((progress - 0.68) / 0.2)) * 100;
-    }
-    return 0;
-  }, [scene.photo_url, animateLive, progress]);
-
   const cameraMotion = useMemo(() => {
     if (!animateLive) {
       return { tx: 0, ty: 0, scale: 1, rot: 0, burstEnv: 0 };
@@ -363,35 +379,53 @@ export default function AnimatedVectorStage({
     [cameraMotion, animateLive]
   );
 
-  const secondarySrc = !useRasterMap && !scene.photo_url ? mediaUrl(scene.secondary_svg_url) : null;
-  const composition = secondarySrc ? scene.composition || "solo" : "solo";
+  const rawSecondarySrc =
+    !useRasterMap &&
+    !scene.photo_url &&
+    scene.composition !== "foreground_backdrop" &&
+    !promptsShareSubject(scene.espresso_prompt, scene.secondary_espresso_prompt)
+      ? mediaUrl(scene.secondary_svg_url)
+      : null;
+  const secondarySrc = rawSecondarySrc;
+  const composition =
+    secondarySrc && (scene.composition === "duet_versus" || scene.composition === "orbit_companion")
+      ? scene.composition
+      : "solo";
   const secondaryEnter = animateLive ? easeOutQuart(clamp01((localTime - 0.28) / 0.55)) : 1;
   const effectOverlay = !useRasterMap ? scene.effect_overlay || "none" : "none";
 
   const mapImgSrc = mediaUrl(scene.raster_url || scene.svg_url) || "";
   const markers = (scene.map_markers || []).slice(0, 5);
+  const isCardFormat = visualFormat === "editorial_card";
 
   return (
     <div
-      className="relative w-full h-full flex items-center justify-center overflow-hidden rounded-2xl p-3"
+      className={`relative w-full h-full flex items-center justify-center overflow-hidden ${
+        useRasterMap || isCardFormat ? "rounded-2xl p-3" : "p-1.5"
+      }`}
       style={{
-        // Crisp pure white cartographic plate for maps (eliminates odd cutouts); warm layered backdrop for animations!
+        // Crisp pure white cartographic plate for maps; framed card ONLY for editorial_card; clean frameless stage for all modern formats!
         background: useRasterMap
           ? "#FFFFFF"
-          : isDarkCanvas
-          ? `linear-gradient(155deg, rgba(255,255,255,0.06), rgba(255,255,255,0.02))`
-          : `linear-gradient(155deg, rgba(20,20,19,0.045), rgba(245,197,24,0.085))`,
+          : isCardFormat
+          ? theme.surface
+          : "transparent",
         border: useRasterMap
           ? "1px solid rgba(20,20,19,0.12)"
-          : isDarkCanvas
-          ? "1px solid rgba(255,255,255,0.09)"
-          : "1px solid rgba(20,20,19,0.09)",
+          : isCardFormat
+          ? `2px solid ${theme.border}`
+          : "none",
+        boxShadow: isCardFormat && !useRasterMap
+          ? `6px 6px 0px ${isDarkCanvas ? theme.accent : theme.border}`
+          : undefined,
       }}
     >
       {/* Subtle Ambient Breathing Radial Accent behind non-map animations */}
-      {!useRasterMap && (
+      {!useRasterMap && visualFormat !== "kinetic_type" && (
         <div
-          className="pointer-events-none absolute -inset-6 opacity-25 blur-2xl"
+          className={`pointer-events-none absolute -inset-6 blur-2xl ${
+            visualFormat === "spotlight_stage" ? "opacity-35" : "opacity-20"
+          }`}
           style={{
             background: `radial-gradient(circle at ${45 + Math.sin(localTime * 0.7) * 14}% ${
               45 + Math.cos(localTime * 0.5) * 12
@@ -400,39 +434,17 @@ export default function AnimatedVectorStage({
         />
       )}
 
-      {/* Blurred Previous-Scene Atmospheric Backdrop Layer (connects timelines/charts/drawings to previous clip; kept off maps for clean cartography!) */}
-      {prevArtUrl && !useRasterMap && (
-        <div
-          className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden"
-          style={{
-            opacity: isChartOrDiagram ? 0.34 : 0.20,
-            transform: `translate3d(${((progress - 0.5) * -14).toFixed(1)}px, ${(
-              (progress - 0.5) *
-              -8
-            ).toFixed(1)}px, 0) scale(1.22)`,
-          }}
-        >
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={prevArtUrl}
-            alt=""
-            aria-hidden
-            className="max-w-[92%] max-h-[92%] object-contain blur-[9px] saturate-125"
-          />
-        </div>
-      )}
-
-      {/* Soft Frosted Glass Scrim on Timelines/Charts so foreground text stays razor-readable over blurred previous clip */}
+      {/* Soft Frosted Glass Plate on Timelines/Charts so foreground text stays razor-readable */}
       {isChartOrDiagram && (
         <div
-          className="pointer-events-none absolute inset-2.5 rounded-xl backdrop-blur-[2px]"
+          className="pointer-events-none absolute inset-2 rounded-xl"
           style={{
             backgroundColor: isDarkCanvas
-              ? "rgba(11,16,38,0.32)"
-              : "rgba(251,243,220,0.44)",
+              ? "rgba(11,16,38,0.34)"
+              : "rgba(255,255,255,0.52)",
             border: isDarkCanvas
-              ? "1px solid rgba(255,255,255,0.08)"
-              : "1px solid rgba(20,20,19,0.07)",
+              ? "1px solid rgba(255,255,255,0.09)"
+              : "1px solid rgba(20,20,19,0.08)",
           }}
         />
       )}
@@ -518,36 +530,8 @@ export default function AnimatedVectorStage({
         </svg>
       )}
 
-      {/* Multi-Object Depth Backdrop Layer (`foreground_backdrop`) */}
-      {secondarySrc && composition === "foreground_backdrop" && (
-        <div
-          className="pointer-events-none absolute inset-4 z-[9] flex items-center justify-center"
-          style={{
-            opacity: 0.36 * secondaryEnter,
-            transform: `translate3d(${(-cameraMotion.tx * 0.4).toFixed(1)}px, ${(
-              -cameraMotion.ty * 0.35 +
-              (1 - secondaryEnter) * 14
-            ).toFixed(1)}px, 0) scale(1.06)`,
-          }}
-        >
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={secondarySrc}
-            alt=""
-            aria-hidden
-            className={`max-w-[88%] max-h-[88%] object-contain blur-[1.2px] ${
-              !isDarkCanvas ? "mix-blend-multiply" : ""
-            }`}
-          />
-        </div>
-      )}
-
       {/* Foreground Crisp Animated Vector Layer */}
-      <div
-        className={`relative z-10 w-full h-full flex items-center justify-center p-1.5 ${
-          composition === "duet_versus" ? "relative" : ""
-        }`}
-      >
+      <div className="relative z-10 w-full h-full flex items-center justify-center p-1.5">
         {useRasterMap ? (
           <div className="relative w-full h-full flex items-center justify-center" style={cameraStyle}>
             {/* Tightly shrink-wrapped image + marker overlay so (x_pct, y_pct) lands PIXEL-EXACT on every city pin! */}
@@ -631,17 +615,17 @@ export default function AnimatedVectorStage({
           </div>
         ) : (
           <div className="relative w-full h-full flex items-center justify-center">
-            {/* Primary Animated Hero Vector */}
+            {/* Primary Animated Hero Vector (co-moves cleanly with photo_morph inside ONE shared transform box — zero double-vision overlap!) */}
             <div
-              className={`relative flex items-center justify-center ${
+              className={`flex items-center justify-center ${
                 composition === "duet_versus"
-                  ? "w-[62%] h-[58%] -translate-x-[15%] -translate-y-[16%]"
+                  ? "absolute top-2 left-2 w-[48%] h-[44%]"
                   : composition === "orbit_companion"
-                  ? "w-[82%] h-[82%] -translate-x-[6%] translate-y-[6%]"
-                  : "w-full h-full"
+                  ? "absolute bottom-2 left-2 w-[66%] h-[64%]"
+                  : "relative w-full h-full"
               }`}
             >
-              <div className="w-full h-full flex items-center justify-center" style={cameraStyle}>
+              <div className="relative w-full h-full flex items-center justify-center" style={cameraStyle}>
                 {svgText ? (
                   <div
                     ref={svgHostRef}
@@ -662,21 +646,21 @@ export default function AnimatedVectorStage({
               </div>
             </div>
 
-            {/* Secondary Composed Prop (`duet_versus` diagonal counterpart or `orbit_companion` corner prop!) */}
+            {/* Non-overlapping Secondary Composed Prop (`duet_versus` bottom-right or `orbit_companion` top-right!) */}
             {secondarySrc && (composition === "duet_versus" || composition === "orbit_companion") && (
               <div
                 className={`pointer-events-none absolute z-20 flex items-center justify-center ${
                   composition === "duet_versus"
-                    ? "right-2 bottom-2 w-[54%] h-[50%]"
-                    : "right-2 top-2 w-[38%] h-[36%]"
+                    ? "right-2 bottom-2 w-[48%] h-[44%]"
+                    : "right-2 top-2 w-[34%] h-[32%]"
                 }`}
                 style={{
                   opacity: secondaryEnter,
-                  transform: `translate3d(${(-cameraMotion.tx * 0.35).toFixed(1)}px, ${(
-                    (1 - secondaryEnter) * 18 +
-                    Math.sin(localTime * 2.1 + 1.4) * 5
-                  ).toFixed(1)}px, 0) scale(${(0.84 + 0.16 * secondaryEnter).toFixed(3)}) rotate(${(
-                    Math.sin(localTime * 1.5 + 0.8) * 2.5
+                  transform: `translate3d(${(-cameraMotion.tx * 0.2).toFixed(1)}px, ${(
+                    (1 - secondaryEnter) * 14 +
+                    Math.sin(localTime * 2.1 + 1.4) * 4
+                  ).toFixed(1)}px, 0) scale(${(0.86 + 0.14 * secondaryEnter).toFixed(3)}) rotate(${(
+                    Math.sin(localTime * 1.5 + 0.8) * 2.2
                   ).toFixed(2)}deg)`,
                 }}
               >
@@ -690,31 +674,6 @@ export default function AnimatedVectorStage({
                   }`}
                 />
               </div>
-            )}
-
-            {/* Glowing Scan-Wipe SVG <-> Real Photo Morph */}
-            {scene.photo_url && photoWipePct > 0.5 && (
-              <>
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={mediaUrl(scene.photo_url) || ""}
-                  alt={`${scene.headline} photo`}
-                  className="pointer-events-none absolute inset-0 m-auto max-w-full max-h-full object-contain"
-                  style={{
-                    clipPath: `inset(0 ${Math.max(0, 100 - photoWipePct).toFixed(1)}% 0 0)`,
-                  }}
-                />
-                {photoWipePct > 2 && photoWipePct < 98 && (
-                  <div
-                    className="pointer-events-none absolute inset-y-2 w-[3px] rounded-full"
-                    style={{
-                      left: `${photoWipePct}%`,
-                      backgroundColor: theme.accent,
-                      boxShadow: `0 0 16px ${theme.accent}, 0 0 6px #fff`,
-                    }}
-                  />
-                )}
-              </>
             )}
           </div>
         )}

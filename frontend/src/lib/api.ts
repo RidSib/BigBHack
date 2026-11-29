@@ -3,6 +3,13 @@ export const API_BASE =
 
 export type ThemeId = "vox" | "kurzgesagt" | "swiss" | "startup";
 export type ThemeChoice = "auto" | ThemeId;
+export type VideoFormat =
+  | "full_bleed"
+  | "split_poster"
+  | "kinetic_type"
+  | "spotlight_stage"
+  | "editorial_card";
+export type VideoFormatChoice = "auto" | VideoFormat;
 export type ModeId = "explainer" | "launch" | "roast" | "news";
 export type ModeChoice = "auto" | ModeId;
 export type MoodId = "curious" | "cinematic" | "witty" | "conversational" | "bold";
@@ -49,12 +56,16 @@ export interface ReviewIssue {
   issue: string;
   suggestion: string;
   suggested_espresso_prompt?: string | null;
+  suggested_visual_type?: VisualType | null;
+  suggested_narration?: string | null;
   auto_applied?: boolean;
 }
 
 export interface ReelReview {
   status: "pending" | "running" | "ready" | "error";
   score: number;
+  initial_score?: number | null;
+  iterations?: number;
   verdict: string;
   visual_cohesion: string;
   pacing_note: string;
@@ -122,7 +133,16 @@ export interface ReelProject {
   topic: string;
   mode: ModeId;
   theme: ThemeId;
+  visual_format?: VideoFormat;
   mood?: MoodId;
+  brand_id?: string | null;
+  brand_name?: string | null;
+  brand_logo_url?: string | null;
+  brand_tagline?: string | null;
+  brand_palette?: Record<string, string> | null;
+  outro_enabled?: boolean;
+  outro_cta?: string;
+  outro_duration_s?: number;
   language: string;
   voice_id: string;
   voice_preset?: string;
@@ -301,6 +321,14 @@ export const MOODS: {
   },
 ];
 
+export const VIDEO_FORMATS: { id: VideoFormat; label: string; hint: string }[] = [
+  { id: "full_bleed", label: "Full Bleed", hint: "Frameless edge-to-edge canvas + glow" },
+  { id: "split_poster", label: "Split Poster", hint: "Editorial color-block band & stripe" },
+  { id: "kinetic_type", label: "Kinetic Type", hint: "Giant headline watermark + framing ticks" },
+  { id: "spotlight_stage", label: "Spotlight", hint: "Radial halo floating on clean canvas" },
+  { id: "editorial_card", label: "Editorial Card", hint: "Classic elevated studio card frame" },
+];
+
 export const THEMES: Record<ThemeId, ThemeSpec> = {
   vox: {
     name: "Vox Editorial",
@@ -360,6 +388,43 @@ export function mediaUrl(path: string | null | undefined): string | null {
   if (!path) return null;
   if (path.startsWith("http")) return path;
   return `${API_BASE}${path}`;
+}
+
+export function formatSocialPostUrl(
+  platform: string | null | undefined,
+  url: string | null | undefined,
+): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  const plat = (platform || "").toLowerCase();
+  if (
+    plat === "youtube" ||
+    trimmed.toLowerCase().includes("youtube.com") ||
+    trimmed.toLowerCase().includes("youtu.be")
+  ) {
+    try {
+      const parsed = new URL(trimmed);
+      const host = parsed.hostname.toLowerCase();
+      let videoId: string | null = null;
+      if (host === "youtu.be" || host === "www.youtu.be") {
+        videoId = parsed.pathname.replace(/^\/+/, "").split("/")[0] || null;
+      } else if (host.endsWith("youtube.com")) {
+        const cleanPath = parsed.pathname.replace(/\/+$/, "");
+        if (cleanPath === "/watch") {
+          videoId = parsed.searchParams.get("v");
+        } else if (cleanPath.startsWith("/shorts/")) {
+          videoId = cleanPath.slice("/shorts/".length).split("/")[0] || null;
+        }
+      }
+      if (videoId) {
+        return `https://www.youtube.com/shorts/${videoId}`;
+      }
+    } catch {
+      // Keep original URL if unparseable
+    }
+  }
+  return trimmed;
 }
 
 export async function fetchVoices(refresh = false): Promise<{
@@ -424,6 +489,24 @@ export async function cloneVoiceApi(payload: {
   return res.json();
 }
 
+export async function previewVoiceApi(payload: {
+  voice_id: string;
+  text?: string;
+  mood?: MoodId;
+  language?: string;
+}): Promise<{ voice_id: string; duration_s: number; audio_data_url: string }> {
+  const res = await fetch(`${API_BASE}/api/voices/preview`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Voice preview failed" }));
+    throw new Error(err.detail || "Voice preview failed");
+  }
+  return res.json();
+}
+
 export async function fetchReels(limit = 20): Promise<ReelProject[]> {
   const res = await fetch(`${API_BASE}/api/reels?limit=${limit}`);
   if (!res.ok) return [];
@@ -457,10 +540,43 @@ export async function updateReelMusicApi(
   return res.json();
 }
 
+export async function toggleReelOutroApi(
+  reelId: string,
+  payload: { outro_enabled: boolean; outro_cta?: string; outro_duration_s?: number }
+): Promise<ReelProject> {
+  const res = await fetch(`${API_BASE}/api/reels/${encodeURIComponent(reelId)}/outro`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Failed to toggle video outro" }));
+    throw new Error(err.detail || "Failed to toggle video outro");
+  }
+  return res.json();
+}
+
+export async function updateReelFormatApi(
+  reelId: string,
+  visual_format: VideoFormat
+): Promise<ReelProject> {
+  const res = await fetch(`${API_BASE}/api/reels/${encodeURIComponent(reelId)}/format`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ visual_format }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Failed to change video format" }));
+    throw new Error(err.detail || "Failed to change video format");
+  }
+  return res.json();
+}
+
 export async function createReelApi(payload: {
   topic: string;
   mode: ModeChoice;
   theme: ThemeChoice;
+  visual_format?: VideoFormatChoice;
   mood: MoodChoice;
   language: string;
   voice_id?: string | null;
@@ -471,6 +587,13 @@ export async function createReelApi(payload: {
   music_track?: string | null;
   generate_thumbnail?: boolean;
   thumbnail_prompt?: string | null;
+  brand_id?: string | null;
+  brand_name?: string | null;
+  brand_logo_url?: string | null;
+  brand_tagline?: string | null;
+  brand_palette?: Record<string, string> | null;
+  outro_enabled?: boolean;
+  outro_cta?: string;
 }): Promise<ReelProject> {
   const res = await fetch(`${API_BASE}/api/reels`, {
     method: "POST",
@@ -715,6 +838,8 @@ export async function publishBrandItemToZernioApi(
     scheduled_for?: string | null;
     timezone?: string;
     include_reel_video?: boolean;
+    carousel_delivery_format?: "carousel" | "music_reel";
+    include_music_credit?: boolean;
   }
 ): Promise<{ message: string; post: ZernioPost }> {
   const res = await fetch(
@@ -728,6 +853,328 @@ export async function publishBrandItemToZernioApi(
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: "Publish failed" }));
     throw new Error(err.detail || "Publish failed");
+  }
+  return res.json();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Instagram Carousels (Nano Banana 2.1 + Background Music + Slideshow MP4)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type CarouselFormat =
+  | "auto"
+  | "meme_remix"
+  | "comic_strip"
+  | "story_progression"
+  | "editorial_cards"
+  | "photo_essay";
+
+export type CarouselAspect = "4:5" | "1:1" | "9:16";
+export type CarouselPlatform = "instagram" | "linkedin";
+export type CarouselSlideRole = "hook" | "setup" | "build" | "twist" | "punchline" | "cta";
+
+export interface CarouselSlide {
+  id: string;
+  index: number;
+  role: CarouselSlideRole;
+  headline: string;
+  subtext: string;
+  image_prompt: string;
+  render_text_in_image: boolean;
+  meme_reference?: string | null;
+  image_url?: string | null;
+  image_status: "pending" | "generating" | "ready" | "error";
+  image_error?: string | null;
+  duration_s: number;
+  revision: number;
+}
+
+export interface CarouselProject {
+  id: string;
+  brand_id?: string | null;
+  schedule_item_id?: string | null;
+  platform?: CarouselPlatform;
+  created_at: string;
+  updated_at: string;
+  status: "queued" | "planning" | "generating_images" | "ready" | "error";
+  progress_pct: number;
+  progress_message: string;
+  error?: string | null;
+  topic: string;
+  title: string;
+  requested_format: CarouselFormat;
+  format: CarouselFormat;
+  format_rationale: string;
+  aspect_ratio: CarouselAspect;
+  mood: MoodId;
+  visual_style_guide: string;
+  caption: string;
+  hashtags: string[];
+  music_enabled: boolean;
+  music_track?: string | null;
+  music_volume: number;
+  outro_enabled?: boolean;
+  outro_cta?: string;
+  outro_slide_id?: string | null;
+  slides: CarouselSlide[];
+  mp4_url?: string | null;
+  mp4_status: "idle" | "rendering" | "ready" | "error";
+  mp4_error?: string | null;
+  pdf_url?: string | null;
+  pdf_status?: "idle" | "rendering" | "ready" | "error";
+  pdf_error?: string | null;
+  published_posts?: PublishedPostRecord[];
+}
+
+export async function fetchCarouselsApi(brandId?: string, limit = 40): Promise<CarouselProject[]> {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (brandId) qs.set("brand_id", brandId);
+  const res = await fetch(`${API_BASE}/api/carousels?${qs.toString()}`, { cache: "no-store" });
+  if (!res.ok) return [];
+  const data = await res.json();
+  return data.carousels || [];
+}
+
+export async function fetchCarouselApi(carouselId: string): Promise<CarouselProject> {
+  const res = await fetch(`${API_BASE}/api/carousels/${encodeURIComponent(carouselId)}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Carousel not found");
+  return res.json();
+}
+
+export async function createCarouselApi(payload: {
+  topic: string;
+  brand_id?: string;
+  schedule_item_id?: string;
+  platform?: CarouselPlatform;
+  format?: CarouselFormat;
+  aspect_ratio?: CarouselAspect;
+  slide_count?: number;
+  mood?: MoodId | "auto";
+  music_enabled?: boolean;
+  music_track?: string | null;
+  outro_enabled?: boolean;
+  outro_cta?: string;
+}): Promise<CarouselProject> {
+  const res = await fetch(`${API_BASE}/api/carousels`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Carousel creation failed" }));
+    throw new Error(err.detail || "Carousel creation failed");
+  }
+  return res.json();
+}
+
+export async function updateCarouselApi(
+  carouselId: string,
+  payload: {
+    title?: string;
+    caption?: string;
+    hashtags?: string[];
+    format?: CarouselFormat;
+    aspect_ratio?: CarouselAspect;
+    mood?: MoodId;
+    visual_style_guide?: string;
+    music_enabled?: boolean;
+    music_track?: string | null;
+    music_volume?: number;
+    slide_order?: string[];
+    slides?: {
+      id: string;
+      role?: CarouselSlideRole;
+      headline?: string;
+      subtext?: string;
+      image_prompt?: string;
+      render_text_in_image?: boolean;
+      meme_reference?: string | null;
+      duration_s?: number;
+    }[];
+  }
+): Promise<CarouselProject> {
+  const res = await fetch(`${API_BASE}/api/carousels/${encodeURIComponent(carouselId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Update failed" }));
+    throw new Error(err.detail || "Update failed");
+  }
+  return res.json();
+}
+
+export async function deleteCarouselApi(carouselId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/carousels/${encodeURIComponent(carouselId)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Delete failed" }));
+    throw new Error(err.detail || "Delete failed");
+  }
+}
+
+export async function toggleCarouselOutroApi(
+  carouselId: string,
+  payload: { outro_enabled: boolean; outro_cta?: string }
+): Promise<CarouselProject> {
+  const res = await fetch(
+    `${API_BASE}/api/carousels/${encodeURIComponent(carouselId)}/outro`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Failed to toggle carousel outro" }));
+    throw new Error(err.detail || "Failed to toggle carousel outro");
+  }
+  return res.json();
+}
+
+export async function regenerateCarouselSlideApi(
+  carouselId: string,
+  slideId: string,
+  payload: {
+    headline?: string;
+    subtext?: string;
+    image_prompt?: string;
+    render_text_in_image?: boolean;
+    meme_reference?: string | null;
+    instruction?: string;
+    use_continuity_ref?: boolean;
+  }
+): Promise<CarouselProject> {
+  const res = await fetch(
+    `${API_BASE}/api/carousels/${encodeURIComponent(carouselId)}/slides/${encodeURIComponent(slideId)}/regenerate`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Slide regeneration failed" }));
+    throw new Error(err.detail || "Slide regeneration failed");
+  }
+  return res.json();
+}
+
+export async function addCarouselSlideApi(
+  carouselId: string,
+  payload: {
+    role?: CarouselSlideRole;
+    headline?: string;
+    subtext?: string;
+    image_prompt: string;
+    render_text_in_image?: boolean;
+    meme_reference?: string | null;
+    insert_at?: number;
+    duration_s?: number;
+  }
+): Promise<CarouselProject> {
+  const res = await fetch(
+    `${API_BASE}/api/carousels/${encodeURIComponent(carouselId)}/slides`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Could not add slide" }));
+    throw new Error(err.detail || "Could not add slide");
+  }
+  return res.json();
+}
+
+export async function deleteCarouselSlideApi(
+  carouselId: string,
+  slideId: string
+): Promise<CarouselProject> {
+  const res = await fetch(
+    `${API_BASE}/api/carousels/${encodeURIComponent(carouselId)}/slides/${encodeURIComponent(slideId)}`,
+    { method: "DELETE" }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Could not delete slide" }));
+    throw new Error(err.detail || "Could not delete slide");
+  }
+  return res.json();
+}
+
+export async function aiEditCarouselApi(
+  carouselId: string,
+  payload: { prompt: string; selected_slide_index?: number | null }
+): Promise<{ summary: string; carousel: CarouselProject }> {
+  const res = await fetch(
+    `${API_BASE}/api/carousels/${encodeURIComponent(carouselId)}/ai-edit`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "AI edit failed" }));
+    throw new Error(err.detail || "AI edit failed");
+  }
+  return res.json();
+}
+
+export async function exportCarouselMp4Api(carouselId: string): Promise<CarouselProject> {
+  const res = await fetch(
+    `${API_BASE}/api/carousels/${encodeURIComponent(carouselId)}/export-mp4`,
+    { method: "POST" }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "MP4 export failed" }));
+    throw new Error(err.detail || "MP4 export failed");
+  }
+  return res.json();
+}
+
+export async function exportCarouselPdfApi(carouselId: string): Promise<CarouselProject> {
+  const res = await fetch(
+    `${API_BASE}/api/carousels/${encodeURIComponent(carouselId)}/export-pdf`,
+    { method: "POST" }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "PDF export failed" }));
+    throw new Error(err.detail || "PDF export failed");
+  }
+  return res.json();
+}
+
+export async function publishCarouselToZernioApi(
+  carouselId: string,
+  payload: {
+    platforms: { platform: string; account_id: string }[];
+    caption?: string;
+    title?: string;
+    hashtags?: string[];
+    mode: "publish_now" | "schedule" | "draft";
+    scheduled_for?: string | null;
+    timezone?: string;
+    delivery_format?: "carousel" | "music_reel";
+    include_music_credit?: boolean;
+  }
+): Promise<{ message: string; post: ZernioPost; carousel: CarouselProject }> {
+  const res = await fetch(
+    `${API_BASE}/api/carousels/${encodeURIComponent(carouselId)}/publish`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Carousel publish failed" }));
+    throw new Error(err.detail || "Carousel publish failed");
   }
   return res.json();
 }

@@ -43,12 +43,17 @@ export default function ReviewModal({
     }
   };
 
-  const handleAutoFix = async (sceneIndex: number, prompt: string) => {
+  const handleAutoFix = async (
+    sceneIndex: number,
+    prompt?: string | null,
+    narration?: string | null
+  ) => {
     setFixingIdx(sceneIndex);
     try {
-      const updated = await regenerateSceneApi(reel.id, sceneIndex, {
-        espresso_prompt: prompt,
-      });
+      const payload: Record<string, string> = {};
+      if (prompt) payload.espresso_prompt = prompt;
+      if (narration) payload.narration = narration;
+      const updated = await regenerateSceneApi(reel.id, sceneIndex, payload);
       onUpdated(updated);
     } finally {
       setFixingIdx(null);
@@ -110,9 +115,20 @@ export default function ReviewModal({
             <>
               <div className="rounded-2xl bg-black/40 border border-white/[0.08] p-4 flex items-center justify-between gap-4">
                 <div>
-                  <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-500">
-                    Director Score · {(review.duration_ms / 1000).toFixed(1)}s audit
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-500">
+                      Director Score · {(review.duration_ms / 1000).toFixed(1)}s audit
+                    </span>
+                    {(review.iterations ?? 1) > 1 && (
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-400/15 border border-emerald-400/30 text-[10px] font-mono font-semibold text-emerald-300">
+                        {review.iterations}-Pass Polish
+                        {review.initial_score != null &&
+                        review.initial_score !== review.score
+                          ? ` · ${review.initial_score.toFixed(1)} → ${review.score.toFixed(1)}`
+                          : ""}
+                      </span>
+                    )}
+                  </div>
                   <p className="text-sm font-semibold text-white mt-0.5">
                     {review.verdict}
                   </p>
@@ -180,29 +196,34 @@ export default function ReviewModal({
                           )}
                           {it.auto_applied && (
                             <span className="inline-block mt-1 px-2 py-0.5 rounded-full bg-emerald-400/10 text-emerald-300 text-[10px] font-medium">
-                              Transition upgraded automatically
+                              Auto-upgraded in Director Polish Pass
                             </span>
                           )}
                         </div>
                       </div>
 
-                      {it.suggested_espresso_prompt && it.scene_index !== null && (
-                        <button
-                          type="button"
-                          disabled={fixingIdx !== null}
-                          onClick={() =>
-                            handleAutoFix(it.scene_index!, it.suggested_espresso_prompt!)
-                          }
-                          className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-400 text-zinc-950 text-[11px] font-semibold hover:bg-amber-300 cursor-pointer disabled:opacity-40"
-                        >
-                          {fixingIdx === it.scene_index ? (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <Wand2 className="w-3 h-3" />
-                          )}
-                          Fix
-                        </button>
-                      )}
+                      {(it.suggested_espresso_prompt || it.suggested_narration) &&
+                        it.scene_index !== null && (
+                          <button
+                            type="button"
+                            disabled={fixingIdx !== null}
+                            onClick={() =>
+                              handleAutoFix(
+                                it.scene_index!,
+                                it.suggested_espresso_prompt,
+                                it.suggested_narration
+                              )
+                            }
+                            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-400 text-zinc-950 text-[11px] font-semibold hover:bg-amber-300 cursor-pointer disabled:opacity-40"
+                          >
+                            {fixingIdx === it.scene_index ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Wand2 className="w-3 h-3" />
+                            )}
+                            Fix
+                          </button>
+                        )}
                     </div>
                   ))}
                 </div>

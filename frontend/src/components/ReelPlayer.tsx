@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Play,
   Pause,
@@ -14,7 +14,9 @@ import {
   ReelProject,
   THEMES,
   ThemeId,
+  ThemeSpec,
   TransitionType,
+  VideoFormat,
   mediaUrl,
   trackAnalyticsEvent,
 } from "../lib/api";
@@ -34,12 +36,11 @@ interface ReelPlayerProps {
   onTimeChange?: (timeS: number) => void;
 }
 
-const TRANSITION_S = 0.52;
-const GHOST_OVERLAP_S = 0.72;
+const TRANSITION_S = 0.5;
 const MUSIC_VOLUME = 0.17; // Clean studio ducking underneath broadcast narration
 
 function formatShortTime(seconds: number): string {
-  const s = Math.max(0, Math.round(seconds));
+  const s = Math.max(0, Math.floor(seconds));
   const mins = Math.floor(s / 60);
   const secs = s % 60;
   return `${mins}:${String(secs).padStart(2, "0")}`;
@@ -48,6 +49,52 @@ function formatShortTime(seconds: number): string {
 function easeInOutCubic(t: number): number {
   const x = Math.max(0, Math.min(1, t));
   return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+}
+
+function easeOutCubic(t: number): number {
+  const x = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - x, 3);
+}
+
+function isDarkHex(hex: string | undefined): boolean {
+  const clean = (hex || "").trim().replace(/^#/, "");
+  const full =
+    clean.length === 3
+      ? clean
+          .split("")
+          .map((c) => c + c)
+          .join("")
+      : clean;
+  if (full.length !== 6) return false;
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return false;
+  return 0.299 * r + 0.587 * g + 0.114 * b < 138;
+}
+
+function resolveEffectiveTheme(reel: ReelProject | null, activeTheme: ThemeId): ThemeSpec {
+  const base = THEMES[activeTheme] || THEMES.vox;
+  const pal = reel?.brand_palette;
+  if (!pal || Object.keys(pal).length === 0) return base;
+  const validHex = (v?: string) => (v && /^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$/.test(v.trim()) ? v.trim() : null);
+  const bg = validHex(pal.bg) || base.bg;
+  const accent = validHex(pal.accent) || base.accent;
+  const accentInk = validHex(pal.accent_ink) || (isDarkHex(accent) ? "#FFFFFF" : "#141413");
+  return {
+    ...base,
+    name: reel?.brand_name ? `${reel.brand_name} Brand` : base.name,
+    bg,
+    surface: validHex(pal.surface) || base.surface,
+    ink: validHex(pal.ink) || (isDarkHex(bg) ? "#F8FAFC" : "#141413"),
+    muted: validHex(pal.muted) || (isDarkHex(bg) ? "#94A3B8" : "#52525B"),
+    accent,
+    accent_ink: accentInk,
+    border: validHex(pal.border) || base.border,
+    caption_bg: validHex(pal.caption_bg) || base.caption_bg,
+    caption_ink: validHex(pal.caption_ink) || base.caption_ink,
+    caption_highlight: validHex(pal.caption_highlight) || accent,
+  };
 }
 
 export default function ReelPlayer({
@@ -63,13 +110,39 @@ export default function ReelPlayer({
   onScenePosChange,
   onTimeChange,
 }: ReelPlayerProps) {
-  const theme = THEMES[activeTheme] || THEMES.vox;
+  const theme = useMemo(
+    () => resolveEffectiveTheme(reel, activeTheme),
+    [reel, activeTheme]
+  );
+  const visualFormat: VideoFormat = reel?.visual_format || "full_bleed";
+  const isDarkCanvas = useMemo(() => isDarkHex(theme.bg), [theme.bg]);
+
   const readyScenes = useMemo(
     () => (reel ? reel.scenes.filter((s) => s.svg_url && s.audio_url) : []),
     [reel]
   );
 
-  const timeline = useMemo(() => {
+  const [realAudioDur, setRealAudioDur] = useState<number | null>(null);
+  const [globalTime, setGlobalTime] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [svgCache, setSvgCache] = useState<Record<string, string>>({});
+  const [logoImgFailed, setLogoImgFailed] = useState(false);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const musicRef = useRef<HTMLAudioElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const lastReportedIdxRef = useRef<number>(-1);
+  const lastHandledJumpNonceRef = useRef<number>(0);
+  const firedMilestonesRef = useRef<Set<string>>(new Set());
+
+  // Smooth wall-clock fallback for the Brand Promo Outro segment (after voiceover WAV ends)
+  const outroClockStartMsRef = useRef<number | null>(null);
+  const outroTimeStartRef = useRef<number>(0);
+  const globalTimeRef = useRef<number>(0);
+  globalTimeRef.current = globalTime;
+
+  const rawTimeline = useMemo(() => {
     let acc = 0;
     return readyScenes.map((sc, idx) => {
       const hasMaster = typeof sc.end_s === "number" && sc.end_s > (sc.start_s ?? 0);
@@ -80,27 +153,66 @@ export default function ReelPlayer({
     });
   }, [readyScenes]);
 
-  const totalDur = useMemo(() => {
-    if (timeline.length === 0) return 0;
-    return timeline[timeline.length - 1].end;
-  }, [timeline]);
+  const rawContentEnd = useMemo(() => {
+    if (rawTimeline.length === 0) return 0;
+    return rawTimeline[rawTimeline.length - 1].end;
+  }, [rawTimeline]);
 
-  const [globalTime, setGlobalTime] = useState(0);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
-  const [svgCache, setSvgCache] = useState<Record<string, string>>({});
+  // Ground truth audio duration: prevents playbar reaching 100% before narration actually finishes!
+  const contentDur = useMemo(() => {
+    if (rawTimeline.length === 0) return 0;
+    if (realAudioDur && Number.isFinite(realAudioDur) && realAudioDur > 0.4) {
+      return realAudioDur;
+    }
+    return rawContentEnd;
+  }, [rawTimeline.length, realAudioDur, rawContentEnd]);
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const musicRef = useRef<HTMLAudioElement | null>(null);
-  const rafRef = useRef<number | null>(null);
-  const lastReportedIdxRef = useRef<number>(-1);
-  const lastHandledJumpNonceRef = useRef<number>(0);
-  const firedMilestonesRef = useRef<Set<string>>(new Set());
+  // Keep scene boundaries aligned cleanly to the real decoded audio length
+  const timeline = useMemo(() => {
+    if (rawTimeline.length === 0) return rawTimeline;
+    if (rawContentEnd <= 0 || Math.abs(contentDur - rawContentEnd) < 0.08) {
+      return rawTimeline;
+    }
+    // If real WAV is longer/shorter than estimate, extend/clamp the final scene cleanly
+    // (or scale gently if mismatch > 2.5s so cuts stay tight to audio!)
+    const diff = contentDur - rawContentEnd;
+    if (Math.abs(diff) <= 2.5 && contentDur > rawTimeline[rawTimeline.length - 1].start + 0.4) {
+      return rawTimeline.map((item, idx) =>
+        idx === rawTimeline.length - 1
+          ? { ...item, end: contentDur, dur: Math.max(0.5, contentDur - item.start) }
+          : item
+      );
+    }
+    const factor = contentDur / rawContentEnd;
+    return rawTimeline.map((item) => {
+      const start = item.start * factor;
+      const end = item.end * factor;
+      return { ...item, start, end, dur: Math.max(0.5, end - start) };
+    });
+  }, [rawTimeline, rawContentEnd, contentDur]);
 
-  // Reset per-reel ClickHouse watch-milestone guards when switching reels
+  const outroEnabled = Boolean(reel?.outro_enabled);
+  const outroDur = outroEnabled && timeline.length > 0 ? Math.max(1.2, reel?.outro_duration_s || 2.6) : 0;
+  const totalDur = contentDur + outroDur;
+
+  const masterAudioSrc = useMemo(() => {
+    if (reel?.master_audio_url) return mediaUrl(reel.master_audio_url);
+    return readyScenes[0]?.audio_url ? mediaUrl(readyScenes[0].audio_url) : null;
+  }, [reel?.master_audio_url, readyScenes]);
+
   useEffect(() => {
     firedMilestonesRef.current = new Set();
-  }, [reel?.id]);
+    setLogoImgFailed(false);
+  }, [reel?.id, reel?.brand_logo_url]);
+
+  // If outro is toggled OFF while parked in the outro segment, clamp time smoothly back inside contentDur
+  useEffect(() => {
+    if (!outroEnabled && contentDur > 0 && globalTimeRef.current > contentDur) {
+      outroClockStartMsRef.current = null;
+      setGlobalTime(contentDur);
+      setIsPlaying(false);
+    }
+  }, [outroEnabled, contentDur]);
 
   // Fire ClickHouse real-time play & 25% / 50% / 100% watch retention milestones
   useEffect(() => {
@@ -129,11 +241,6 @@ export default function ReelPlayer({
       }
     }
   }, [reel, isPlaying, globalTime, totalDur]);
-
-  const masterAudioSrc = useMemo(() => {
-    if (reel?.master_audio_url) return mediaUrl(reel.master_audio_url);
-    return readyScenes[0]?.audio_url ? mediaUrl(readyScenes[0].audio_url) : null;
-  }, [reel?.master_audio_url, readyScenes]);
 
   // Preload all scene SVGs, HiDPI map rasters, and photos upfront -> ZERO flash
   useEffect(() => {
@@ -174,10 +281,14 @@ export default function ReelPlayer({
   // Reset timeline ONLY when switching to a different reel or a newly re-voiced voice track
   useEffect(() => {
     const audio = audioRef.current;
+    setRealAudioDur(null);
+    outroClockStartMsRef.current = null;
     if (audio && masterAudioSrc && audio.dataset.src !== masterAudioSrc) {
       audio.src = masterAudioSrc;
       audio.dataset.src = masterAudioSrc;
       audio.load();
+    } else if (audio && Number.isFinite(audio.duration) && audio.duration > 0.4) {
+      setRealAudioDur(audio.duration);
     }
     if (musicRef.current) {
       musicRef.current.pause();
@@ -187,7 +298,7 @@ export default function ReelPlayer({
     setIsPlaying(Boolean(autoPlay && masterAudioSrc));
   }, [reel?.id, masterAudioSrc, autoPlay]);
 
-  // External scene jump (only when jumpNonce actually increments so live music swaps never reset playback!)
+  // External scene jump (only when jumpNonce increments so live music/outro swaps never reset playback!)
   useEffect(() => {
     if (
       jumpNonce === 0 ||
@@ -199,6 +310,7 @@ export default function ReelPlayer({
     lastHandledJumpNonceRef.current = jumpNonce;
     const item = timeline[Math.min(selectedScenePos, timeline.length - 1)];
     if (!item) return;
+    outroClockStartMsRef.current = null;
     const audio = audioRef.current;
     if (audio) {
       if (masterAudioSrc && audio.dataset.src !== masterAudioSrc) {
@@ -206,16 +318,32 @@ export default function ReelPlayer({
         audio.dataset.src = masterAudioSrc;
         audio.load();
       }
-      audio.currentTime = item.start;
+      try {
+        audio.currentTime = Math.min(item.start, Math.max(0, (audio.duration || contentDur) - 0.05));
+      } catch {
+        // ignore seek before metadata
+      }
     }
     if (musicRef.current && Number.isFinite(musicRef.current.duration) && musicRef.current.duration > 1) {
       musicRef.current.currentTime = item.start % musicRef.current.duration;
     }
     setGlobalTime(item.start);
     setIsPlaying(true);
-  }, [selectedScenePos, jumpNonce, timeline, masterAudioSrc]);
+  }, [selectedScenePos, jumpNonce, timeline, masterAudioSrc, contentDur]);
 
-  // Sync voice track playback
+  const finishPlayback = useCallback(() => {
+    outroClockStartMsRef.current = null;
+    if (reel?.id && !firedMilestonesRef.current.has("w100")) {
+      firedMilestonesRef.current.add("w100");
+      trackAnalyticsEvent({ event_type: "watch_100", reel, watch_sec: totalDur });
+    }
+    setIsPlaying(false);
+    audioRef.current?.pause();
+    musicRef.current?.pause();
+    setGlobalTime(totalDur);
+  }, [reel, totalDur]);
+
+  // Sync voice track playback (only plays while globalTime < contentDur!)
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio || !masterAudioSrc) return;
@@ -225,27 +353,38 @@ export default function ReelPlayer({
       audio.load();
     }
     audio.muted = isMuted;
+    const inOutroNow = outroDur > 0 && globalTimeRef.current >= Math.max(0.1, contentDur - 0.04);
     if (isPlaying) {
-      const p = audio.play();
-      if (p && typeof p.catch === "function") {
-        p.catch((err: unknown) => {
-          const name = err instanceof Error ? err.name : "";
-          if (autoPlay && !audio.muted && name === "NotAllowedError") {
-            audio.muted = true;
-            setIsMuted(true);
-            const p2 = audio.play();
-            if (p2 && typeof p2.catch === "function") {
-              p2.catch(() => setIsPlaying(false));
+      if (inOutroNow) {
+        audio.pause();
+        if (outroClockStartMsRef.current === null) {
+          outroTimeStartRef.current = Math.max(contentDur, globalTimeRef.current);
+          outroClockStartMsRef.current = performance.now();
+        }
+      } else {
+        outroClockStartMsRef.current = null;
+        const p = audio.play();
+        if (p && typeof p.catch === "function") {
+          p.catch((err: unknown) => {
+            const name = err instanceof Error ? err.name : "";
+            if (autoPlay && !audio.muted && name === "NotAllowedError") {
+              audio.muted = true;
+              setIsMuted(true);
+              const p2 = audio.play();
+              if (p2 && typeof p2.catch === "function") {
+                p2.catch(() => setIsPlaying(false));
+              }
+            } else if (name !== "AbortError") {
+              setIsPlaying(false);
             }
-          } else if (name !== "AbortError") {
-            setIsPlaying(false);
-          }
-        });
+          });
+        }
       }
     } else {
+      outroClockStartMsRef.current = null;
       audio.pause();
     }
-  }, [masterAudioSrc, isPlaying, isMuted, autoPlay]);
+  }, [masterAudioSrc, isPlaying, isMuted, autoPlay, contentDur, outroDur]);
 
   // Sync live swappable background music (switches tracks or toggles ON/OFF seamlessly WHILE PLAYING!)
   useEffect(() => {
@@ -268,15 +407,14 @@ export default function ReelPlayer({
 
     if (isPlaying) {
       const startPlay = () => {
-        if (srcChanged && audioRef.current && Number.isFinite(m.duration) && m.duration > 1) {
-          m.currentTime = audioRef.current.currentTime % m.duration;
+        if (srcChanged && Number.isFinite(m.duration) && m.duration > 1) {
+          m.currentTime = globalTimeRef.current % m.duration;
         }
         const p = m.play();
         if (p && typeof p.catch === "function") p.catch(() => {});
       };
       if (srcChanged) {
         m.addEventListener("loadedmetadata", startPlay, { once: true });
-        // Also kick play immediately in case browser allows it
         const p = m.play();
         if (p && typeof p.catch === "function") p.catch(() => {});
       } else {
@@ -287,21 +425,44 @@ export default function ReelPlayer({
     }
   }, [musicEnabled, musicTrackUrl, isPlaying, isMuted]);
 
-  // 60fps master clock
+  // Accurate 60fps master clock spanning BOTH real `<audio>` playback AND optional Brand Outro tail!
   useEffect(() => {
     if (!isPlaying) {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       return;
     }
     const tick = () => {
-      if (audioRef.current) setGlobalTime(audioRef.current.currentTime || 0);
+      const audio = audioRef.current;
+      const music = musicRef.current;
+
+      if (outroClockStartMsRef.current !== null && outroDur > 0) {
+        const elapsed = (performance.now() - outroClockStartMsRef.current) / 1000;
+        const nextT = outroTimeStartRef.current + elapsed;
+        // Gently fade out background music during final 0.9s of outro
+        if (music && musicEnabled && !isMuted) {
+          const remaining = Math.max(0, totalDur - nextT);
+          music.volume = remaining < 0.9 ? MUSIC_VOLUME * (remaining / 0.9) : MUSIC_VOLUME;
+        }
+        if (nextT >= totalDur) {
+          finishPlayback();
+          return;
+        }
+        setGlobalTime(nextT);
+      } else if (audio) {
+        const ct = audio.currentTime || 0;
+        if (music && musicEnabled && !isMuted) {
+          const remaining = Math.max(0, totalDur - ct);
+          music.volume = outroDur === 0 && remaining < 0.9 ? MUSIC_VOLUME * (remaining / 0.9) : MUSIC_VOLUME;
+        }
+        setGlobalTime(Math.min(ct, contentDur || ct));
+      }
       rafRef.current = requestAnimationFrame(tick);
     };
     rafRef.current = requestAnimationFrame(tick);
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
     };
-  }, [isPlaying]);
+  }, [isPlaying, outroDur, contentDur, totalDur, musicEnabled, isMuted, finishPlayback]);
 
   const activeIdx = useMemo(() => {
     if (!timeline.length) return 0;
@@ -323,21 +484,33 @@ export default function ReelPlayer({
     }
   }, [activeIdx, onScenePosChange]);
 
-  const handleEnded = () => {
-    if (reel?.id && !firedMilestonesRef.current.has("w100")) {
-      firedMilestonesRef.current.add("w100");
-      trackAnalyticsEvent({ event_type: "watch_100", reel, watch_sec: totalDur });
+  const handleAudioDuration = () => {
+    const audio = audioRef.current;
+    if (audio && Number.isFinite(audio.duration) && audio.duration > 0.4) {
+      setRealAudioDur(audio.duration);
     }
-    setIsPlaying(false);
-    musicRef.current?.pause();
-    setGlobalTime(totalDur);
+  };
+
+  const handleAudioEnded = () => {
+    if (outroDur > 0 && isPlaying) {
+      // Transition cleanly from last voiceover scene into Brand Promo Outro without stopping!
+      outroTimeStartRef.current = contentDur;
+      outroClockStartMsRef.current = performance.now();
+      setGlobalTime(contentDur);
+      return;
+    }
+    finishPlayback();
   };
 
   const togglePlay = () => {
     if (!timeline.length) return;
     if (!isPlaying && globalTime >= Math.max(0.1, totalDur - 0.15)) {
+      outroClockStartMsRef.current = null;
       if (audioRef.current) audioRef.current.currentTime = 0;
-      if (musicRef.current) musicRef.current.currentTime = 0;
+      if (musicRef.current) {
+        musicRef.current.currentTime = 0;
+        musicRef.current.volume = MUSIC_VOLUME;
+      }
       setGlobalTime(0);
       setIsPlaying(true);
       return;
@@ -346,23 +519,49 @@ export default function ReelPlayer({
   };
 
   const handleScrub = (target: number) => {
-    if (!timeline.length) return;
+    if (!timeline.length || totalDur <= 0) return;
     const clamped = Math.max(0, Math.min(totalDur, target));
-    if (audioRef.current) audioRef.current.currentTime = clamped;
+    const audio = audioRef.current;
+    if (clamped < contentDur - 0.03) {
+      outroClockStartMsRef.current = null;
+      if (audio) {
+        try {
+          audio.currentTime = Math.min(clamped, Math.max(0, (audio.duration || contentDur) - 0.04));
+        } catch {
+          // ignore
+        }
+        if (isPlaying) {
+          const p = audio.play();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        }
+      }
+    } else if (outroDur > 0) {
+      audio?.pause();
+      outroTimeStartRef.current = clamped;
+      outroClockStartMsRef.current = isPlaying ? performance.now() : null;
+    }
     if (musicRef.current && Number.isFinite(musicRef.current.duration) && musicRef.current.duration > 1) {
       musicRef.current.currentTime = clamped % musicRef.current.duration;
+      musicRef.current.volume = MUSIC_VOLUME;
     }
     setGlobalTime(clamped);
   };
 
-  const isDarkCanvas =
-    theme.bg.toLowerCase() === "#0b1026" || theme.bg.toLowerCase() === "#09090b";
-
   const progressPct =
-    totalDur > 0 ? Math.min(100, (globalTime / totalDur) * 100) : 0;
+    totalDur > 0 ? Math.min(100, Math.max(0, (globalTime / totalDur) * 100)) : 0;
 
   const bgDriftX = -(globalTime * 9) % 24;
   const bgDriftY = -(globalTime * 4) % 24;
+
+  // Brand Outro overlay opacity (0.42s smooth morph crossfade right at contentDur)
+  const outroFadeHalf = 0.22;
+  const outroOpacity =
+    outroDur > 0 && globalTime >= contentDur - outroFadeHalf
+      ? easeInOutCubic((globalTime - (contentDur - outroFadeHalf)) / (outroFadeHalf * 2))
+      : 0;
+  const outroLocalT = Math.max(0, globalTime - contentDur);
+  const outroEnter = easeOutCubic(Math.min(1, outroLocalT / 0.55));
+  const outroCtaEnter = easeOutCubic(Math.min(1, Math.max(0, outroLocalT - 0.24) / 0.5));
 
   let activeWipeBarPct: number | null = null;
   if (timeline.length > 1) {
@@ -378,13 +577,55 @@ export default function ReelPlayer({
     }
   }
 
+  const activeHeadlineWords = (timeline[activeIdx]?.sc.headline || "").toUpperCase().split(/\s+/).slice(0, 3);
+  const brandDisplayName = (reel?.brand_name || reel?.title || "VectorReel").trim();
+  const brandInitials = brandDisplayName
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((w) => w[0]?.toUpperCase() || "")
+    .join("") || "B";
+  const outroCtaText = (reel?.outro_cta || `Discover ${brandDisplayName}`).trim();
+
+  // Format-tailored background texture
+  const canvasBackgroundStyle = useMemo<React.CSSProperties>(() => {
+    if (visualFormat === "editorial_card") {
+      return {
+        backgroundColor: theme.bg,
+        backgroundImage: `radial-gradient(${
+          isDarkCanvas ? "rgba(255,255,255,0.09)" : "rgba(20,20,19,0.08)"
+        } 1px, transparent 1px)`,
+        backgroundSize: "22px 22px",
+        backgroundPosition: `${bgDriftX.toFixed(1)}px ${bgDriftY.toFixed(1)}px`,
+      };
+    }
+    if (visualFormat === "full_bleed") {
+      return {
+        backgroundColor: theme.bg,
+        backgroundImage: `linear-gradient(${
+          isDarkCanvas ? "rgba(255,255,255,0.04)" : "rgba(20,20,19,0.045)"
+        } 1px, transparent 1px), linear-gradient(90deg, ${
+          isDarkCanvas ? "rgba(255,255,255,0.04)" : "rgba(20,20,19,0.045)"
+        } 1px, transparent 1px)`,
+        backgroundSize: "34px 34px",
+        backgroundPosition: `${bgDriftX.toFixed(1)}px ${bgDriftY.toFixed(1)}px`,
+      };
+    }
+    return { backgroundColor: theme.bg };
+  }, [visualFormat, theme.bg, isDarkCanvas, bgDriftX, bgDriftY]);
+
   return (
     <div className="relative flex flex-col items-center">
-      {/* Persistent voice + live-swappable background music elements (NEVER unmount on fullscreen!) */}
-      <audio ref={audioRef} onEnded={handleEnded} preload="auto" />
+      {/* Persistent voice + live-swappable background music elements */}
+      <audio
+        ref={audioRef}
+        onLoadedMetadata={handleAudioDuration}
+        onDurationChange={handleAudioDuration}
+        onEnded={handleAudioEnded}
+        preload="auto"
+      />
       <audio ref={musicRef} loop preload="auto" />
 
-      {/* Smoothly Transitioning 9:16 Stage Frame (Zero Playback Interruption on Fullscreen!) */}
+      {/* Smoothly Transitioning 9:16 Stage Frame */}
       <div
         onClick={togglePlay}
         className={`relative aspect-[9/16] rounded-[26px] overflow-hidden select-none cursor-pointer transition-all duration-300 ease-out ${
@@ -392,26 +633,89 @@ export default function ReelPlayer({
             ? "h-[min(83vh,840px)] shadow-[0_40px_120px_rgba(0,0,0,0.92)] ring-1 ring-white/20"
             : "w-[315px] sm:w-[350px] shadow-[0_32px_90px_rgba(0,0,0,0.75)] ring-1 ring-white/15"
         }`}
-        style={{
-          backgroundColor: theme.bg,
-          backgroundImage: `radial-gradient(${
-            isDarkCanvas ? "rgba(255,255,255,0.08)" : "rgba(20,20,19,0.075)"
-          } 1px, transparent 1px)`,
-          backgroundSize: "24px 24px",
-          backgroundPosition: `${bgDriftX.toFixed(1)}px ${bgDriftY.toFixed(1)}px`,
-        }}
+        style={canvasBackgroundStyle}
       >
-        {/* Persistent Connected Accent Orb drifting subtly across cuts */}
-        <div
-          className="pointer-events-none absolute w-48 h-48 rounded-full blur-3xl opacity-22 transition-all duration-700"
-          style={{
-            backgroundColor: theme.accent,
-            left: `${16 + (activeIdx % 2) * 44}%`,
-            top: `${14 + ((activeIdx * 23) % 45)}%`,
-          }}
-        />
+        {/* Visual Format Decorative Architecture Layer */}
+        {visualFormat === "full_bleed" && (
+          <>
+            <div
+              className="pointer-events-none absolute -top-20 -left-16 w-60 h-60 rounded-full blur-3xl opacity-25 transition-all duration-700"
+              style={{ backgroundColor: theme.accent }}
+            />
+            <div
+              className="pointer-events-none absolute -bottom-24 -right-16 w-64 h-64 rounded-full blur-3xl opacity-20 transition-all duration-700"
+              style={{ backgroundColor: theme.accent }}
+            />
+          </>
+        )}
 
-        {/* Top segmented beat bar */}
+        {visualFormat === "split_poster" && (
+          <>
+            <div
+              className="pointer-events-none absolute inset-x-0 top-0 h-[23%] opacity-18"
+              style={{ backgroundColor: theme.accent }}
+            />
+            <div
+              className="pointer-events-none absolute inset-y-0 left-0 w-2"
+              style={{ backgroundColor: theme.accent }}
+            />
+            <div
+              className="pointer-events-none absolute inset-x-5 top-[23%] h-[1px] opacity-35"
+              style={{ backgroundColor: theme.accent }}
+            />
+          </>
+        )}
+
+        {visualFormat === "kinetic_type" && (
+          <>
+            <div
+              className="pointer-events-none absolute inset-x-6 top-6 h-[3px] rounded-full opacity-85"
+              style={{ backgroundColor: theme.accent }}
+            />
+            <div className="pointer-events-none absolute inset-x-4 top-10 flex flex-col gap-2 overflow-hidden opacity-[0.065]">
+              {activeHeadlineWords.map((w, wi) => (
+                <span
+                  key={`${wi}-${w}`}
+                  className="font-display font-black leading-[0.88] tracking-tighter text-[62px] select-none"
+                  style={{ color: theme.ink }}
+                >
+                  {w}
+                </span>
+              ))}
+            </div>
+            {/* Corner registration marks */}
+            <span className="pointer-events-none absolute top-9 left-5 w-4 h-4 border-t-2 border-l-2 opacity-70" style={{ borderColor: theme.accent }} />
+            <span className="pointer-events-none absolute top-9 right-5 w-4 h-4 border-t-2 border-r-2 opacity-70" style={{ borderColor: theme.accent }} />
+            <span className="pointer-events-none absolute bottom-28 left-5 w-4 h-4 border-b-2 border-l-2 opacity-70" style={{ borderColor: theme.accent }} />
+            <span className="pointer-events-none absolute bottom-28 right-5 w-4 h-4 border-b-2 border-r-2 opacity-70" style={{ borderColor: theme.accent }} />
+          </>
+        )}
+
+        {visualFormat === "spotlight_stage" && (
+          <>
+            <div
+              className="pointer-events-none absolute left-1/2 top-[43%] -translate-x-1/2 -translate-y-1/2 w-64 h-64 rounded-full blur-3xl opacity-32"
+              style={{ backgroundColor: theme.accent }}
+            />
+            <div
+              className="pointer-events-none absolute left-1/2 top-[43%] -translate-x-1/2 -translate-y-1/2 w-[78%] aspect-square rounded-full border opacity-20"
+              style={{ borderColor: theme.accent }}
+            />
+          </>
+        )}
+
+        {visualFormat === "editorial_card" && (
+          <div
+            className="pointer-events-none absolute w-48 h-48 rounded-full blur-3xl opacity-22 transition-all duration-700"
+            style={{
+              backgroundColor: theme.accent,
+              left: `${16 + (activeIdx % 2) * 44}%`,
+              top: `${14 + ((activeIdx * 23) % 45)}%`,
+            }}
+          />
+        )}
+
+        {/* Top segmented beat bar (+ optional Promo Outro segment!) */}
         <div className="absolute top-3.5 inset-x-4 z-30 flex gap-1.5">
           {(timeline.length
             ? timeline
@@ -443,6 +747,29 @@ export default function ReelPlayer({
               </div>
             );
           })}
+          {outroDur > 0 && (
+            <div
+              className="h-[3px] flex-[0.65] rounded-full overflow-hidden"
+              style={{
+                backgroundColor: isDarkCanvas
+                  ? "rgba(255,255,255,0.18)"
+                  : "rgba(0,0,0,0.14)",
+              }}
+              title="Brand Outro"
+            >
+              <div
+                className="h-full rounded-full transition-[width] duration-75"
+                style={{
+                  width: `${
+                    globalTime <= contentDur
+                      ? 0
+                      : Math.min(100, Math.round(((globalTime - contentDur) / outroDur) * 100))
+                  }%`,
+                  backgroundColor: theme.accent,
+                }}
+              />
+            </div>
+          )}
         </div>
 
         {/* Loading / Empty State */}
@@ -500,11 +827,6 @@ export default function ReelPlayer({
                   : "cross_glide";
               const outKind: TransitionType = sc.transition_to_next || "morph_lift";
 
-              const prevScene = idx > 0 ? timeline[idx - 1].sc : null;
-              const prevArtUrl = prevScene
-                ? mediaUrl(prevScene.photo_url || prevScene.raster_url || prevScene.svg_url)
-                : null;
-
               let opacity = 0;
               let tx = 0;
               let ty = 0;
@@ -524,7 +846,7 @@ export default function ReelPlayer({
                   tx = (1 - p) * 100;
                 } else if (inKind === "zoom_through") {
                   opacity = p;
-                  scale = 0.80 + 0.20 * p;
+                  scale = 0.8 + 0.2 * p;
                   blurPx = (1 - p) * 3.5;
                 } else if (inKind === "wipe_reveal") {
                   opacity = 1;
@@ -536,7 +858,13 @@ export default function ReelPlayer({
                   scale = 0.95 + 0.05 * p;
                   zIndex = 18;
                 }
-              } else if (isLast || globalTime <= end - halfT) {
+              } else if (isLast && outroDur === 0) {
+                opacity = 1;
+              } else if (isLast && outroDur > 0) {
+                opacity = 1 - outroOpacity;
+                ty = -outroOpacity * 16;
+                scale = 1 - outroOpacity * 0.04;
+              } else if (globalTime <= end - halfT) {
                 opacity = 1;
               } else if (globalTime < end + halfT) {
                 const p = easeInOutCubic((globalTime - (end - halfT)) / TRANSITION_S);
@@ -552,33 +880,20 @@ export default function ReelPlayer({
                   clipPath = `inset(0 0 0 ${(p * 100).toFixed(1)}%)`;
                   zIndex = 12;
                 } else if (outKind === "morph_lift") {
-                  opacity = 1 - p * 0.84;
-                  ty = -p * 30;
-                  scale = 1 - p * 0.2;
-                  blurPx = p * 6;
+                  opacity = 1 - p;
+                  ty = -p * 24;
+                  scale = 1 - p * 0.08;
                   zIndex = 8;
                 } else {
                   opacity = 1 - p;
                   ty = -p * 18;
                   scale = 1 - 0.03 * p;
                 }
-              } else if (
-                !isLast &&
-                outKind === "morph_lift" &&
-                globalTime < end + halfT + GHOST_OVERLAP_S
-              ) {
-                const gp = (globalTime - (end + halfT)) / GHOST_OVERLAP_S;
-                opacity = 0.16 * (1 - easeInOutCubic(gp));
-                ty = -30 - gp * 14;
-                scale = 0.8 - gp * 0.05;
-                blurPx = 8;
-                zIndex = 5;
               } else {
                 opacity = 0;
               }
 
               const isVisible = opacity > 0.005;
-              const isGhost = zIndex === 5;
               const localT = Math.max(0, globalTime - start);
 
               const rawTimings = sc.word_timings || [];
@@ -609,7 +924,9 @@ export default function ReelPlayer({
               return (
                 <div
                   key={`${reel?.id}-${sc.index}`}
-                  className="absolute inset-0 flex flex-col justify-between pt-8 pb-14 px-5"
+                  className={`absolute inset-0 flex flex-col justify-between pb-14 ${
+                    visualFormat === "editorial_card" ? "pt-7 px-5" : "pt-7 px-3.5"
+                  }`}
                   style={{
                     opacity,
                     transform: `translate3d(${tx.toFixed(1)}%, ${ty.toFixed(1)}px, 0) scale(${scale.toFixed(4)})`,
@@ -620,37 +937,21 @@ export default function ReelPlayer({
                     zIndex,
                   }}
                 >
-                  {/* Top Headline + Voice Bars + Stat Pill */}
-                  <div
-                    className="flex items-center justify-between gap-2 z-20"
-                    style={{ opacity: isGhost ? 0 : 1 }}
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      {isPlaying && idx === activeIdx && (
-                        <span className="inline-flex items-end gap-[2px] h-3 shrink-0">
-                          {[0, 1, 2].map((b) => (
-                            <span
-                              key={b}
-                              className="w-[2.5px] rounded-full"
-                              style={{
-                                backgroundColor: theme.accent,
-                                height: `${35 + Math.abs(Math.sin(globalTime * 11 + b * 1.6)) * 65}%`,
-                              }}
-                            />
-                          ))}
-                        </span>
-                      )}
-                      <span
-                        className="text-[13px] font-display font-bold uppercase tracking-wide truncate"
-                        style={{ color: theme.ink }}
-                      >
-                        {sc.headline}
-                      </span>
-                    </div>
-
+                  {/* Clean Center Animated Vector Stage */}
+                  <div className="relative flex-1 mb-2.5 flex items-center justify-center overflow-hidden">
+                    <AnimatedVectorStage
+                      scene={sc}
+                      svgText={sc.svg_url ? svgCache[sc.svg_url] : undefined}
+                      theme={theme}
+                      localTime={localT}
+                      sceneDur={Math.max(sc.duration_s || dur, 1)}
+                      isPlaying={isPlaying && isVisible}
+                      isDarkCanvas={isDarkCanvas}
+                      visualFormat={visualFormat}
+                    />
                     {sc.stat_callout && (
                       <span
-                        className="shrink-0 px-2 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase shadow-sm"
+                        className="pointer-events-none absolute top-3 right-3 z-20 px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold uppercase shadow-sm"
                         style={{
                           backgroundColor: theme.accent,
                           color: theme.accent_ink,
@@ -661,25 +962,8 @@ export default function ReelPlayer({
                     )}
                   </div>
 
-                  {/* Center Pre-mounted Animated Vector Stage (with Blurred Previous-Clip Continuity!) */}
-                  <div className="relative flex-1 my-2 flex items-center justify-center overflow-hidden rounded-2xl">
-                    <AnimatedVectorStage
-                      scene={sc}
-                      svgText={sc.svg_url ? svgCache[sc.svg_url] : undefined}
-                      prevArtUrl={prevArtUrl}
-                      theme={theme}
-                      localTime={localT}
-                      sceneDur={Math.max(sc.duration_s || dur, 1)}
-                      isPlaying={isPlaying && isVisible}
-                      isDarkCanvas={isDarkCanvas}
-                    />
-                  </div>
-
                   {/* Bold Kinetic Highlight Captions */}
-                  <div
-                    className="z-20 min-h-[72px] flex flex-col items-center justify-end"
-                    style={{ opacity: isGhost ? 0 : 1 }}
-                  >
+                  <div className="z-20 min-h-[72px] flex flex-col items-center justify-end">
                     <div className="flex flex-wrap items-center justify-center gap-x-1 gap-y-1 max-w-[96%]">
                       {(visibleWords.length > 0
                         ? visibleWords.map((w) => w.word)
@@ -693,12 +977,12 @@ export default function ReelPlayer({
                         return (
                           <span
                             key={`${globalW}-${word}`}
-                            className={`font-display leading-[1.08] font-bold uppercase tracking-tight px-1.5 py-0.5 transition-transform duration-75 ${
+                            className={`font-display leading-[1.08] font-bold uppercase tracking-tight px-1.5 py-0.5 rounded-[4px] transition-transform duration-75 ${
                               fullscreen ? "text-[30px]" : "text-[23px]"
                             }`}
                             style={{
-                              backgroundColor: isWordActive ? theme.ink : theme.accent,
-                              color: isWordActive ? theme.accent : theme.accent_ink,
+                              backgroundColor: isWordActive ? theme.accent : theme.caption_bg,
+                              color: isWordActive ? theme.accent_ink : theme.caption_ink,
                               transform: isWordActive
                                 ? "scale(1.08) translateY(-1px)"
                                 : "scale(1)",
@@ -714,6 +998,94 @@ export default function ReelPlayer({
               );
             })}
 
+            {/* Optional Toggleable Brand Promo Outro Cut (logo + brand name + tagline + CTA pill!) */}
+            {outroDur > 0 && outroOpacity > 0.005 && (
+              <div
+                className="absolute inset-0 z-24 flex flex-col items-center justify-center px-7 pb-10 text-center"
+                style={{
+                  opacity: outroOpacity,
+                  backgroundColor: theme.bg,
+                }}
+              >
+                <div
+                  className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-64 h-64 rounded-full blur-3xl opacity-35"
+                  style={{ backgroundColor: theme.accent }}
+                />
+
+                <div
+                  className="relative z-10 flex flex-col items-center"
+                  style={{
+                    transform: `translateY(${((1 - outroEnter) * 18).toFixed(1)}px) scale(${(
+                      0.92 +
+                      0.08 * outroEnter
+                    ).toFixed(3)})`,
+                  }}
+                >
+                  {/* Crisp Brand-Tinted Logo Pedestal (matches BrandLogo so white cutouts & opaque logos both pop!) */}
+                  <div
+                    className="w-20 h-20 rounded-3xl flex items-center justify-center overflow-hidden shadow-xl mb-5 p-3"
+                    style={{
+                      backgroundColor:
+                        theme.accent_ink === "#FFFFFF" ? theme.accent : "#151924",
+                      border: `2.5px solid ${theme.accent}`,
+                    }}
+                  >
+                    {reel?.brand_logo_url && !logoImgFailed ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={reel.brand_logo_url}
+                        alt={brandDisplayName}
+                        onError={() => setLogoImgFailed(true)}
+                        className="w-full h-full object-contain"
+                      />
+                    ) : (
+                      <span
+                        className="font-display font-black text-2xl tracking-tight text-white"
+                      >
+                        {brandInitials}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Brand Name */}
+                  <h3
+                    className={`font-display font-black tracking-tight leading-tight ${
+                      fullscreen ? "text-3xl" : "text-2xl"
+                    }`}
+                    style={{ color: theme.ink }}
+                  >
+                    {brandDisplayName}
+                  </h3>
+
+                  {/* Brand Tagline */}
+                  {reel?.brand_tagline && (
+                    <p
+                      className="mt-2 text-xs leading-relaxed max-w-[230px]"
+                      style={{ color: theme.muted }}
+                    >
+                      {reel.brand_tagline}
+                    </p>
+                  )}
+
+                  {/* Animated Product-Adjusted CTA Pill */}
+                  <div
+                    className="mt-6 px-5 py-2.5 rounded-full font-semibold text-xs tracking-wide shadow-lg"
+                    style={{
+                      backgroundColor: theme.accent,
+                      color: theme.accent_ink,
+                      opacity: outroCtaEnter,
+                      transform: `translateY(${((1 - outroCtaEnter) * 12).toFixed(1)}px) scale(${(
+                        1 +
+                        0.02 * Math.sin(outroLocalT * 4.5)
+                      ).toFixed(3)})`,
+                    }}
+                  >
+                    {outroCtaText}
+                  </div>
+                </div>
+              </div>
+            )}
+
             {activeWipeBarPct !== null && (
               <div
                 className="pointer-events-none absolute inset-y-0 z-25 w-2"
@@ -727,10 +1099,10 @@ export default function ReelPlayer({
           </div>
         )}
 
-        {/* Integrated Bottom Scrubber + Seamless Fullscreen Toggle */}
+        {/* Integrated Bottom Scrubber + Accurate Elapsed / Total Time + Seamless Fullscreen Toggle */}
         <div
           onClick={(e) => e.stopPropagation()}
-          className="absolute bottom-0 inset-x-0 z-30 h-11 px-3.5 flex items-center gap-2.5 bg-gradient-to-t from-black/75 via-black/40 to-transparent text-white"
+          className="absolute bottom-0 inset-x-0 z-30 h-11 px-3.5 flex items-center gap-2.5 bg-gradient-to-t from-black/80 via-black/45 to-transparent text-white"
         >
           <button
             type="button"
@@ -761,20 +1133,27 @@ export default function ReelPlayer({
             }}
             className="relative flex-1 h-4 flex items-center cursor-pointer"
           >
-            <div className="w-full h-[3px] rounded-full bg-white/30 overflow-hidden">
+            <div className="relative w-full h-[3px] rounded-full bg-white/30 overflow-hidden">
+              {/* Subtle divider tick showing where the optional Brand Outro begins */}
+              {outroDur > 0 && totalDur > 0 && (
+                <span
+                  className="absolute top-0 bottom-0 w-[2px] bg-amber-300/80 z-10"
+                  style={{ left: `${((contentDur / totalDur) * 100).toFixed(1)}%` }}
+                />
+              )}
               <div
-                className="h-full rounded-full bg-white transition-[width] duration-75"
-                style={{ width: `${progressPct}%` }}
+                className="h-full rounded-full bg-white"
+                style={{ width: `${progressPct.toFixed(2)}%` }}
               />
             </div>
             <span
               className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full bg-white shadow"
-              style={{ left: `${progressPct}%` }}
+              style={{ left: `${progressPct.toFixed(2)}%` }}
             />
           </div>
 
-          <span className="text-[11px] font-mono text-white/90 tabular-nums">
-            {formatShortTime(isPlaying ? globalTime : totalDur)}
+          <span className="text-[10.5px] font-mono text-white/90 tabular-nums whitespace-nowrap">
+            {formatShortTime(globalTime)} / {formatShortTime(totalDur)}
           </span>
 
           <button

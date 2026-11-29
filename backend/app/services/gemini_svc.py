@@ -23,6 +23,8 @@ from app.models import (
     ThemeChoice,
     ThemeId,
     TransitionType,
+    VideoFormat,
+    VideoFormatChoice,
     VisualType,
 )
 
@@ -130,6 +132,10 @@ class StoryboardOutput(BaseModel):
         default="vox",
         description="Best matching visual palette: vox (editorial warm cream/amber for history, culture, economics), kurzgesagt (midnight neon cyan for space, AI, tech, physics), swiss (crisp gallery red/white for design, architecture, politics, journalism), startup (launch dark indigo/emerald for products, startups, coding).",
     )
+    suggested_visual_format: VideoFormat = Field(
+        default="kinetic_type",
+        description="Distinct visual frame layout (AVOID making every video a windowed card!): full_bleed (edge-to-edge borderless cinematic canvas), split_poster (bold top color-blocked masthead band + clean lower visual stage), kinetic_type (floating borderless hero art on open brand color canvas with bold architectural accent line), spotlight_stage (rich ambient spotlight backdrop with floating hero prop, no box), editorial_card (classic framed editorial box — use sparingly).",
+    )
     suggested_mood: MoodId = Field(
         default="curious",
         description="Best matching voice & storytelling tone: cinematic (epic history, space, war, suspense, disasters), witty (absurd facts, roasts, scams, corporate irony, quirky mysteries), bold (product launches, AI breakthroughs, big records), conversational (health, psychology, habits, warm human stories), curious (science mechanisms, urban design, economics, smart explainers).",
@@ -228,6 +234,8 @@ def _build_storyboard_sync(
     num_scenes: int,
     language: str,
     performance_hints: str = "",
+    visual_format: VideoFormatChoice = "auto",
+    brand_palette: dict[str, str] | None = None,
 ) -> StoryboardOutput:
     client = genai.Client(api_key=settings.gemini_api_key)
     lang_name = LANGUAGE_NAMES.get(language, "English")
@@ -261,12 +269,13 @@ def _build_storyboard_sync(
 You create crisp 9:16 vertical animated vector videos powered by F13 Espresso (native SVG) and Gradium expressive TTS.
 
 CRITICAL RULES FOR `espresso_prompt` (F13 Espresso ONLY succeeds on these 4 visual categories; abstract/vague prompts fail with HTTP 422):
-1. `drawing`: Name ONE vivid, **ISOLATED concrete physical object** with an unmistakable silhouette (vehicle, machine, landmark, creature, weapon, instrument, building, artifact).
-   - GOOD: "a medieval Ottoman bronze siege cannon", "the golden James Webb Space Telescope", "the Hubble Space Telescope with solar wings", "a yellow Berlin U-Bahn train", "a wild Australian emu standing tall", "a brass compass"
-   - BAD (DO NOT USE!): vague clouds/glows/abstract blobs ("an infant galaxy shimmering in crimson", "glowing energy", "invisible waves"), plain featureless circles ("a golden sun", "a bright moon"), ground/horizon scenery ("standing in a wheat field", "sprinting across red desert"), OR textbook trigger words ("anatomical", "labeled", "scientific diagram") which force tiny cluttered callout lines! Always describe a detailed, unmistakable isolated physical object (e.g. "a sunlit wooden bedroom window", "a vibrant stylized pink human brain", "a gleaming vintage telescope")!
-   - Set `espresso_photo: true` on ONE striking `drawing` scene (best on Scene 1, paired with `animation: "photo_morph"`).
-   - ALWAYS set `espresso_labels: false` (tiny callout text clutters vertical 9:16 mobile frames!).
-2. `chart`: ALWAYS begin with the explicit chart kind + concrete figures/steps (3 to 4 items max, short 1–2 word labels, and ONE uniform numeric unit across all bars — NEVER mix days & minutes or thousands & billions in the same chart!):
+1. `drawing`: Name ONE vivid, **ISOLATED, MULTI-COLORED concrete physical object** with rich internal detail and an unmistakable silhouette (vehicle, instrument, machine, landmark, creature, kitchenware, artifact).
+   - **ANTI-SILHOUETTE RULE (MANDATORY!):** NEVER ask for "matte black", "all black", "dark silhouette", or plain flat cards/papers! ALWAYS specify **2–3 contrasting colors + concrete visible details** so F13 Espresso draws a gorgeous editorial illustration instead of a flat dark blob!
+   - GOOD: "a brass and cream vintage mechanical stopwatch with crisp dial ticks and red second hand", "a gleaming red and chrome espresso machine with pressure gauge", "a yellow Berlin U-Bahn subway train with bright headlights", "a golden brass astronomical compass with ornate needle", "a steaming terracotta Dutch oven pot with copper lid".
+   - BAD (DO NOT USE!): monochrome black objects ("a sleek matte black stopwatch"), paper/cards that vector generators confuse ("an embossed invitation card"), vague clouds/glows/abstract blobs ("glowing energy", "invisible waves"), ground/horizon scenery ("standing in a wheat field"), OR textbook trigger words ("anatomical", "labeled", "scientific diagram").
+   - ALWAYS set `espresso_photo: false` and `espresso_labels: false` (crisp pure vector editorial art, zero clutter!).
+2. `chart`: ALWAYS begin with the explicit chart kind + concrete figures/steps (3 to 4 items max, short 1–2 word labels, and ONE uniform numeric unit across all bars — NEVER mix days & minutes or thousands & billions, and AVOID trivial `0%` baseline bars when real non-zero benchmarks tell a stronger story!):
+   - **EXACT NUMBER SYNC (MANDATORY!):** Every figure spoken in that scene's `narration` MUST match the exact label printed on the chart! (Example: if the narration says *"fifty percent and one hundred thirty-three percent gain"*, label the bars `Standard: 10%`, `Candivore: 50%`, `TREEPLLA: 133%` — NEVER print `233%` while saying `133%`!)
    - STRONGLY PREFER bold visual charts that fill 9:16 space well: `"bar chart of ..."`, `"donut chart of ..."`, `"line chart of ..."`, `"pie chart of ..."`.
    - Only use `"timeline of ..."` or `"flowchart of ..."` with 3-4 punchy items (2-4 words each) when chronological sequence is essential.
 3. `map`: ALWAYS start with `"map of <region/country/city> with <2 to 3 key places> marked"` or `"highlighted"`. Keep labels to 2–3 iconic places so markers stay clean!
@@ -276,7 +285,7 @@ STRICT VISUAL VARIETY & MULTI-OBJECT DYNAMISM (MANDATORY!):
 - NEVER include more than ONE `map` scene in the entire video!
 - NEVER include more than ONE `chart` OR `timeline` OR `flowchart` OR `diagram` scene in the entire video!
 - TEND STRONGLY TOWARDS VISUALLY EXCITING `drawing` SCENES: For a {num_scenes}-scene reel, at least {max(2, num_scenes - 2)} scenes MUST be vivid, iconic concrete `drawing` illustrations!
-- **MULTI-OBJECT SHOTS (USE ON 1 TO 2 DRAWING SCENES!)**: Don't make every scene a lonely lone object! On **1 or 2** non-photo `drawing` scenes (typically Scene 2, 3, or 4), set `composition` to `"duet_versus"`, `"orbit_companion"`, or `"foreground_backdrop"` and provide a distinct, concrete `secondary_espresso_prompt` (isolated object, 3–7 English words) that interacts meaningfully with the primary subject (e.g. primary `"a sleek Formula 1 race car"` + secondary `"a yellow pneumatic impact wrench"` with `"orbit_companion"`, or primary `"a vintage twin bell alarm clock"` + secondary `"a steaming white espresso cup"` with `"duet_versus"`, or primary `"a white supersonic Concorde jet"` + secondary `"an airport air traffic control tower"` with `"foreground_backdrop"`). Keep Scene 1 (`photo_morph`), maps, and charts strictly `composition: "solo"` with `secondary_espresso_prompt: null`!
+- **MULTI-OBJECT SHOTS (USE ON 1 TO 2 DRAWING SCENES — NEVER OVERLAPPING OR DUPLICATE!)**: Don't make every scene a lonely lone object, AND NEVER overlap two similar objects! On **1 or 2** non-photo `drawing` scenes (typically Scene 2, 3, or 4), set `composition` to `"duet_versus"` or `"orbit_companion"` (NEVER `"foreground_backdrop"`) and provide a **completely different, non-overlapping** concrete `secondary_espresso_prompt` (3–7 English words, ZERO shared subject nouns with `espresso_prompt`! e.g. primary `"a sleek Formula 1 race car"` + secondary `"a yellow pneumatic impact wrench"`, or primary `"a vintage twin bell alarm clock"` + secondary `"a steaming white espresso cup"`). Keep Scene 1 (`photo_morph`), maps, and charts strictly `composition: "solo"` with `secondary_espresso_prompt: null`!
 - **SUBJECT-AWARE KINETIC CHOREOGRAPHY (BRING OBJECTS TO LIFE TASTEFULLY!)**:
   - Match `motion_action` & `effect_overlay` directly to the physical nature of the object on screen:
     • Vehicles / trains / jets / race cars / ships → `drive_glide` + `speed_lines` (for fast vehicles) or `none` (for calm boats).
@@ -288,12 +297,16 @@ STRICT VISUAL VARIETY & MULTI-OBJECT DYNAMISM (MANDATORY!):
     • Maps, charts, and calm documentary objects → `gentle_breathe` + `none`.
   - **TONE RESTRAINT**: Keep `motion_intensity` `"subtle"` for `cinematic`/`conversational` moods, `"moderate"` for `curious`, and `"moderate"`/`"energetic"` for `witty`/`bold` — dynamic and alive, NEVER chaotic or cartoonish!
 
-CHARACTERFUL, APPROPRIATE VOICEOVER DIRECTION (MOOD: {mood_header}):
+SOULFUL, HUMAN VOICEOVER DIRECTION (MOOD: {mood_header}):
 - {mood_guidance_block}
-- Give the voice genuine personality and human rhythm — NEVER flat Wikipedia prose, and NEVER cheesy shouting or clickbait clichés ("Hey guys!", "You won't believe!").
-- Use natural punctuation (short lead-in sentences, questions, commas, crisp final clauses) so Gradium performs real inflection. Prefer periods/commas over excessive em-dashes so captions chunk cleanly!
-- Vary `voice_pace` (-1.4 .. +0.8) and `voice_energy` (0.72 .. 1.05) across scenes so the pacing breathes naturally like a real narrator.
-- Spell out spoken numbers/symbols cleanly in `narration` (e.g. "fourteen fifty-three" or "ten billion euros", putting "1453" or "€10B" in `stat_callout`).
+- **ZERO ROBOTIC / CORPORATE BROCHURE COPY (STRICT!):** Read every line aloud in your head! If a sentence sounds like a LinkedIn press release or PowerPoint bullet (e.g. *"Structured milestone ladders guide every player into organic in-app purchase conversion"*), REWRITE IT into warm, vivid, spoken human English!
+  - BAD (soulless robot): *"Standard ad networks lose players at the tutorial wall, burning acquisition budgets in forty-eight hours."*
+  - GOOD (alive, human): *"Most ad networks buy you clicks. Two days later? Those players vanish before the tutorial ends."*
+- **TWO-BEAT SPOKEN RHYTHM (UNFORGETTABLE PROSODY):** Across each 12-18 word scene, use **rhythmic contrast** — pair a short punchy 2-5 word hook/question/pivot with a vivid, breath-filled payoff (using contractions like `don't`, `it's`, `here's`, natural `?`, `,`, `.` pauses so Gradium TTS lifts pitch and breathes like a real person!).
+- **ANTI-AD-COPY CLOSER:** End Scene {num_scenes} with a sharp human takeaway, surprising contrast, or memorable truth — NEVER a stiff commercial tagline like *"Powered by X"* or *"That's how X turns Y into Z"*!
+- **STRICTLY OBEY BANNED PHRASES:** If the topic includes `(Avoid: ...)` or brand voice rules, NEVER use any of those banned phrases or clichés!
+- Vary `voice_pace` (`-0.8` snappy hook to `+0.5` weighted reveal/closer — NEVER rush all scenes fast!) and `voice_energy` (`0.84` grounded to `1.06` lively peak) across the 4 scenes so the vocal performance arcs like a real storyteller!
+- Spell out spoken numbers/symbols cleanly in `narration` (e.g. "fifty percent", "forty-eight hours", putting "+133%" or "48h" in `stat_callout`).
 
 PACING, VISUAL CONTINUITY & CONNECTED TRANSITIONS:
 - Create EXACTLY {num_scenes} scenes that feel like ONE continuous connected visual story — never disconnected random clips!
@@ -303,6 +316,8 @@ PACING, VISUAL CONTINUITY & CONNECTED TRANSITIONS:
 - Headlines (2–4 punchy words), narration, social_caption, and chart labels in {lang_name}. (Keep `drawing` prompts in English.)
 - Format guidance: {mode_desc}
 - Visual theme guidance: {theme_desc}
+- DIVERSE VISUAL LAYOUT FORMAT (`suggested_visual_format`): {"Echo `" + visual_format + "`." if visual_format != "auto" else "Pick the most fitting borderless/editorial format (`full_bleed`, `split_poster`, `kinetic_type`, `spotlight_stage`, or occasionally `editorial_card`) so videos feel visually diverse and NEVER all look like the same boxed window!"}
+{f"- BRAND COLOR PALETTE HANDOVER (USE THESE EXACT COLORS IN YOUR ILLUSTRATION PROMPTS!): Canvas={brand_palette.get('bg')}, Accent={brand_palette.get('accent')}, Ink={brand_palette.get('ink')}, Surface={brand_palette.get('surface')}. Weave these exact brand colors naturally into your `espresso_prompt` subjects and thumbnail concept!" if brand_palette else ""}
 - TONE-FIRST MUSIC SELECTION: Pick `suggested_music_track` to match your chosen `suggested_mood` FIRST, then the topic:
   - If `witty`/roast: lobby_time.mp3 (dry wit jazz), sneaky_snitch.mp3 (clever heist/irony), scheming_weasel.mp3 (mischievous scandal), local_forecast_elevator.mp3 (deadpan quirky), monkeys_spinning_monkeys.mp3 (playful chaos).
   - If `cinematic`: legionnaire.mp3 (epic war/empire/siege), passage_of_time.mp3 (prestige documentary/history/space), undertow.mp3 (deep suspense), the_complex.mp3 (tense investigation).
@@ -348,6 +363,8 @@ async def generate_storyboard(
     num_scenes: int,
     language: str,
     performance_hints: str = "",
+    visual_format: VideoFormatChoice = "auto",
+    brand_palette: dict[str, str] | None = None,
 ) -> StoryboardOutput:
     return await asyncio.to_thread(
         _build_storyboard_sync,
@@ -359,6 +376,8 @@ async def generate_storyboard(
         num_scenes,
         language,
         performance_hints,
+        visual_format,
+        brand_palette,
     )
 
 

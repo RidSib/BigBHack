@@ -10,17 +10,25 @@ import {
   Film,
   Loader2,
   Plus,
+  RotateCcw,
   Search,
   Send,
   Sparkles,
+  Trash2,
 } from "lucide-react";
 import {
   BrandBrain,
   CompetitorAnalysisResponse,
   analyzeCompetitorsApi,
+  deleteBrandApi,
+  recreateBrandApi,
 } from "../../lib/fab16Api";
+import { computeBrandTheme, contrastInkOn, normalizeHex, relativeLuminance, rgba } from "../../lib/brandTheme";
 import { ZernioAccount, fetchZernioStatus } from "../../lib/api";
 import PublishSocialModal from "../PublishSocialModal";
+import PublishInboxBell from "../PublishInboxBell";
+import AuthHeaderControls from "./AuthHeaderControls";
+import BrandLogo from "./BrandLogo";
 
 interface Fab16LandingProps {
   initialBrands: BrandBrain[];
@@ -46,8 +54,12 @@ function StatusDot({ status }: { status: string }) {
 
 export default function Fab16Landing({ initialBrands }: Fab16LandingProps) {
   const router = useRouter();
-  const [brands] = useState<BrandBrain[]>(initialBrands);
+  const [brands, setBrands] = useState<BrandBrain[]>(initialBrands);
   const [composerInput, setComposerInput] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingBrandId, setDeletingBrandId] = useState<string | null>(null);
+  const [recreatingBrandId, setRecreatingBrandId] = useState<string | null>(null);
+  const [workspaceNotice, setWorkspaceNotice] = useState<string | null>(null);
 
   const showcaseBrands = useMemo(() => {
     const demos = brands.filter((b) => b.is_demo);
@@ -110,7 +122,8 @@ export default function Fab16Landing({ initialBrands }: Fab16LandingProps) {
 
   const plate = useMemo(() => {
     const cols = activeBrand?.tokens.colors || [];
-    const pick = (r: string, fb: string) => cols.find((c) => c.role === r)?.hex || fb;
+    const pick = (r: string, fb: string) =>
+      normalizeHex(cols.find((c) => c.role === r)?.hex, fb);
     return {
       canvas: pick("canvas", "#0B0D12"),
       ink: pick("ink", "#F4F5F7"),
@@ -119,9 +132,7 @@ export default function Fab16Landing({ initialBrands }: Fab16LandingProps) {
     };
   }, [activeBrand]);
 
-  const isLight =
-    plate.canvas.toLowerCase().startsWith("#f") ||
-    plate.canvas.toLowerCase().startsWith("#e");
+  const isLight = relativeLuminance(plate.canvas) > 0.45;
 
   return (
     <div className="min-h-screen bg-[#080A0E] text-zinc-100">
@@ -158,6 +169,8 @@ export default function Fab16Landing({ initialBrands }: Fab16LandingProps) {
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            <PublishInboxBell />
+
             <button
               type="button"
               onClick={() => setSocialsOpen(true)}
@@ -166,7 +179,7 @@ export default function Fab16Landing({ initialBrands }: Fab16LandingProps) {
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  zernioAccounts.length > 0 ? "bg-emerald-400" : "bg-amber-400"
+                  zernioAccounts.length > 0 ? "bg-emerald-400" : "bg-rose-500"
                 }`}
               />
               <Send className="w-3 h-3" />
@@ -194,6 +207,8 @@ export default function Fab16Landing({ initialBrands }: Fab16LandingProps) {
                 <ArrowUpRight className="w-3 h-3 text-zinc-500" />
               </Link>
             </div>
+
+            <AuthHeaderControls />
           </div>
         </div>
       </header>
@@ -272,22 +287,20 @@ export default function Fab16Landing({ initialBrands }: Fab16LandingProps) {
               {/* Tall Tactile Vertical Swatch Columns (direct from Nano Banana design!) */}
               <div className="grid grid-cols-5 gap-2 h-44">
                 {activeBrand.tokens.colors.slice(0, 5).map((c) => {
-                  const lightSw =
-                    c.hex.toLowerCase().startsWith("#f") ||
-                    c.hex.toLowerCase().startsWith("#e") ||
-                    c.hex.toLowerCase().startsWith("#b");
+                  const safeHex = normalizeHex(c.hex, "#F5C518");
+                  const inkColor = contrastInkOn(safeHex);
                   return (
                     <div
                       key={c.id}
                       className="rounded-xl p-2.5 flex flex-col justify-end border border-white/[0.08]"
-                      style={{ backgroundColor: c.hex }}
-                      title={`${c.name} (${c.role})`}
+                      style={{ backgroundColor: safeHex }}
+                      title={`${c.name} (${c.role}) · ${safeHex}`}
                     >
                       <span
                         className="text-[9px] font-mono font-semibold tracking-wider uppercase truncate"
-                        style={{ color: lightSw ? "#111215" : "#F4F5F7" }}
+                        style={{ color: inkColor }}
                       >
-                        {c.hex}
+                        {safeHex}
                       </span>
                     </div>
                   );
@@ -447,8 +460,15 @@ export default function Fab16Landing({ initialBrands }: Fab16LandingProps) {
 
         {/* 3. Minimal Brand Workspaces Row */}
         <section id="workspaces" className="scroll-mt-24 space-y-5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-lg font-bold text-white">Brand Workspaces</h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <h2 className="text-lg font-bold text-white">Brand Workspaces</h2>
+              {workspaceNotice && (
+                <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-[11px] font-mono text-emerald-300">
+                  {workspaceNotice}
+                </span>
+              )}
+            </div>
             <Link
               href="/new"
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] text-xs font-medium text-zinc-200 transition"
@@ -459,26 +479,38 @@ export default function Fab16Landing({ initialBrands }: Fab16LandingProps) {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {brands.map((b) => {
-              const acc = b.tokens.colors.find((c) => c.role === "accent")?.hex || "#F5C518";
+              const bt = computeBrandTheme(b);
               const genCount = b.schedule.filter((s) => s.draft).length;
+              const isConfirming = confirmDeleteId === b.id;
+              const isDeleting = deletingBrandId === b.id;
+              const isRecreating = recreatingBrandId === b.id;
+
               return (
-                <Link
+                <div
                   key={b.id}
-                  href={`/brand/${b.id}`}
-                  className="group rounded-2xl bg-[#0D1016] hover:bg-[#121620] border border-white/[0.08] hover:border-white/20 p-5 flex flex-col justify-between gap-4 transition"
+                  onClick={() => router.push(`/brand/${b.id}`)}
+                  className="group rounded-2xl bg-[#0D1016] hover:bg-[#11151E] border border-white/[0.08] hover:border-white/20 p-5 pt-5 flex flex-col justify-between gap-4 transition cursor-pointer relative overflow-hidden"
                 >
+                  <div
+                    className="absolute inset-x-0 top-0 h-[2.5px]"
+                    style={{ backgroundColor: bt.accent }}
+                  />
                   <div className="space-y-3">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className="w-2.5 h-2.5 rounded-full"
-                          style={{ backgroundColor: acc }}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <BrandLogo
+                          name={b.name}
+                          logoUrl={b.tokens.logo_url}
+                          logoSvg={b.tokens.logo_svg}
+                          domainUrl={b.domain_url}
+                          accentHex={bt.accent}
+                          size="sm"
                         />
-                        <span className="text-sm font-bold text-white group-hover:text-amber-300 transition">
+                        <span className="text-sm font-bold text-white group-hover:text-amber-300 transition truncate">
                           {b.name}
                         </span>
                       </div>
-                      <div className="flex items-center gap-1.5" title="Identity · Wiki · Strategy · Schedule">
+                      <div className="flex items-center gap-1.5 shrink-0" title="Identity · Wiki · Strategy · Schedule">
                         <StatusDot status={b.sections.identity.status} />
                         <StatusDot status={b.sections.wiki.status} />
                         <StatusDot status={b.sections.strategy.status} />
@@ -487,27 +519,112 @@ export default function Fab16Landing({ initialBrands }: Fab16LandingProps) {
                     </div>
 
                     <div className="flex gap-1">
-                      {b.tokens.colors.slice(0, 5).map((c) => (
+                      {bt.swatches.slice(0, 5).map((c) => (
                         <span
                           key={c.id}
                           className="h-1.5 flex-1 rounded-full"
                           style={{ backgroundColor: c.hex }}
+                          title={`${c.name} (${c.hex})`}
                         />
                       ))}
                     </div>
 
-                    <p className="text-xs text-zinc-400 truncate">
+                    <p className="text-xs text-zinc-300/80 truncate">
                       {b.tokens.tagline || b.category}
                     </p>
                   </div>
 
-                  <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500">
-                    <span>
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="flex items-center justify-between gap-2 text-[11px] font-mono text-zinc-500 pt-1 border-t border-white/[0.05]"
+                  >
+                    <span className="truncate">
                       {b.schedule.length} scheduled · {genCount} generated
                     </span>
-                    <ArrowRight className="w-3.5 h-3.5 group-hover:text-amber-400 group-hover:translate-x-0.5 transition" />
+
+                    {isConfirming ? (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isDeleting}
+                          onClick={async () => {
+                            setDeletingBrandId(b.id);
+                            try {
+                              await deleteBrandApi(b.id);
+                              setBrands((prev) => {
+                                const next = prev.filter((x) => x.id !== b.id);
+                                if (activeBrandId === b.id && next[0]) {
+                                  setActiveBrandId(next[0].id);
+                                }
+                                return next;
+                              });
+                              setConfirmDeleteId(null);
+                              setWorkspaceNotice(`Deleted ${b.name}`);
+                              window.setTimeout(() => setWorkspaceNotice(null), 3500);
+                            } finally {
+                              setDeletingBrandId(null);
+                            }
+                          }}
+                          className="px-2 py-0.5 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-[10px] font-bold cursor-pointer"
+                        >
+                          {isDeleting ? "..." : "Delete"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="px-2 py-0.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-zinc-300 text-[10px] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isRecreating}
+                          onClick={async () => {
+                            setRecreatingBrandId(b.id);
+                            try {
+                              const updated = await recreateBrandApi(b.id, { scope: "identity" });
+                              setBrands((prev) =>
+                                prev.map((x) => (x.id === updated.id ? updated : x))
+                              );
+                              setWorkspaceNotice(`Recreated ${updated.name} identity`);
+                              window.setTimeout(() => setWorkspaceNotice(null), 4000);
+                            } finally {
+                              setRecreatingBrandId(null);
+                            }
+                          }}
+                          className="p-1.5 rounded-lg text-zinc-500 hover:text-amber-300 hover:bg-amber-400/10 transition cursor-pointer"
+                          title={`Recreate ${b.name} brand identity`}
+                          aria-label={`Recreate ${b.name}`}
+                        >
+                          {isRecreating ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                          ) : (
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(b.id)}
+                          className="p-1.5 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 transition cursor-pointer"
+                          title={`Delete ${b.name}`}
+                          aria-label={`Delete ${b.name}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                        <Link
+                          href={`/brand/${b.id}`}
+                          className="p-1.5 rounded-lg text-zinc-500 group-hover:text-amber-400 transition"
+                          title={`Open ${b.name}`}
+                        >
+                          <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition" />
+                        </Link>
+                      </div>
+                    )}
                   </div>
-                </Link>
+                </div>
               );
             })}
           </div>

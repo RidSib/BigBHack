@@ -1,10 +1,18 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
+
+from app.fab16.auth import resolve_request_auth
+from app.fab16.social_analytics import (
+    get_social_analytics_report,
+    log_fab16_event,
+    sync_social_analytics_to_clickhouse,
+)
 
 from app.fab16.models import (
     CompetitorAnalyzeRequest,
@@ -63,7 +71,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "brand_id": {"type": "string"},
                 "task": {"type": "string"},
-                "channel": {"type": "string", "enum": ["vectorreel", "x_thread", "linkedin", "reddit", "article"]},
+                "channel": {"type": "string", "enum": ["vectorreel", "ig_carousel", "x_thread", "linkedin", "reddit", "article"]},
             },
             "required": ["brand_id"],
         },
@@ -190,7 +198,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "brand_id": {"type": "string"},
-                "channel": {"type": "string", "enum": ["vectorreel", "x_thread", "linkedin", "reddit", "article"]},
+                "channel": {"type": "string", "enum": ["vectorreel", "ig_carousel", "x_thread", "linkedin", "reddit", "article"]},
                 "label": {"type": "string"},
                 "cadence": {"type": "string"},
                 "posture": {"type": "string"},
@@ -225,7 +233,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "week": {"type": "integer", "default": 1},
                 "day_label": {"type": "string", "default": "Wed"},
                 "month_day": {"type": "integer"},
-                "channel": {"type": "string", "enum": ["vectorreel", "x_thread", "linkedin", "reddit", "article"]},
+                "channel": {"type": "string", "enum": ["vectorreel", "ig_carousel", "x_thread", "linkedin", "reddit", "article"]},
                 "title": {"type": "string"},
                 "hook": {"type": "string"},
                 "generation_prompt": {"type": "string"},
@@ -303,10 +311,32 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "brand_id": {"type": "string"},
                 "content": {"type": "string"},
-                "channel": {"type": "string", "enum": ["vectorreel", "x_thread", "linkedin", "reddit", "article"]},
+                "channel": {"type": "string", "enum": ["vectorreel", "ig_carousel", "x_thread", "linkedin", "reddit", "article"]},
                 "include_rewrite": {"type": "boolean", "default": True},
             },
             "required": ["brand_id", "content"],
+        },
+    },
+    {
+        "name": "sync_social_analytics",
+        "description": "Pull latest YouTube and Instagram account insights, published posts, and retention curves from Zernio and snapshot into ClickHouse Cloud.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "brand_id": {"type": "string", "description": "Optional fallback brand_id for unattributed posts."},
+            },
+        },
+    },
+    {
+        "name": "get_social_analytics",
+        "description": "Query ClickHouse Cloud for YouTube and Instagram performance, tracked posts, creative DNA attribution, retention curves, and Fab16 activity.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "brand_id": {"type": "string"},
+                "platform": {"type": "string", "enum": ["youtube", "instagram"]},
+                "days": {"type": "integer", "default": 30},
+            },
         },
     },
 ]
@@ -507,6 +537,18 @@ async def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         )
         return verdict.model_dump()
 
+    if name == "sync_social_analytics":
+        return await sync_social_analytics_to_clickhouse(
+            fallback_brand_id=args.get("brand_id"),
+        )
+
+    if name == "get_social_analytics":
+        return await get_social_analytics_report(
+            brand_id=args.get("brand_id"),
+            platform=args.get("platform"),
+            days=int(args.get("days", 30)),
+        )
+
     raise KeyError(f"Unknown MCP tool '{name}'")
 
 
@@ -518,12 +560,23 @@ async def mcp_info():
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "transport": "streamable-http-jsonrpc",
         "endpoint": "/mcp",
+        "auth": {
+            "schemes": ["Bearer <clerk_jwt>", "Bearer <fab16_live_key>", "X-Fab16-Key"],
+            "required": os.environ.get("FAB16_REQUIRE_AUTH", "").strip().lower() in ("1", "true", "yes"),
+        },
         "tools": [t["name"] for t in MCP_TOOLS],
     }
 
 
 @fab16_mcp_router.post("/mcp")
 async def mcp_jsonrpc(request: Request):
+    try:
+        resolve_request_auth(request)
+    except HTTPException as exc:
+        return JSONResponse(
+            {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": exc.detail}},
+            status_code=exc.status_code,
+        )
     body = await request.json()
     req_id = body.get("id")
     method = body.get("method", "")
@@ -544,6 +597,11 @@ async def mcp_jsonrpc(request: Request):
             tname = params.get("name", "")
             targs = params.get("arguments") or {}
             data = await _dispatch_tool(tname, targs)
+            log_fab16_event(
+                event_type="mcp_call",
+                brand_id=str(targs.get("brand_id") or ""),
+                meta={"tool": tname},
+            )
             result = {
                 "content": [{"type": "text", "text": json.dumps(data, indent=2)}],
                 "structuredContent": data if isinstance(data, dict) else {"result": data},

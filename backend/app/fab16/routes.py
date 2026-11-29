@@ -1,9 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
+
+from app.fab16.auth import (
+    create_mcp_api_key,
+    list_mcp_api_keys,
+    resolve_request_auth,
+    revoke_mcp_api_key,
+)
 
 from app.fab16.models import (
     BatchGenerateRequest,
@@ -11,10 +18,13 @@ from app.fab16.models import (
     BlueprintRefineRequest,
     CompetitorAnalyzeRequest,
     CreateBrandRequest,
+    CreateCampaignRequest,
     IntakeAnalyzeRequest,
     JudgeContentRequest,
     PatchDecisionRequest,
     RegenerateComponentRequest,
+    ToggleAutoPostRequest,
+    ToggleItemOutroRequest,
     TriageDecisionRequest,
     UpdateIdentityRequest,
     UpdateWikiPageRequest,
@@ -26,6 +36,8 @@ from app.fab16.models import (
 from app.fab16.services import (
     compile_brand_context,
     create_brand_brain,
+    create_brand_campaign,
+    delete_brand_brain,
     delete_schedule_item,
     export_brand_artifact,
     generate_scheduled_batch,
@@ -35,7 +47,9 @@ from app.fab16.services import (
     list_generated_content,
     propose_learning_patch,
     query_knowledge_graph,
+    recreate_brand_brain,
     refresh_brand_competitors,
+    refresh_brand_logo,
     regenerate_component,
     resolve_triage_finding,
     resolve_wiki_patch,
@@ -46,15 +60,77 @@ from app.fab16.services import (
     run_intake_analysis,
     run_wiki_instruction,
     run_wiki_lint,
+    sync_brand_autopost,
+    toggle_brand_auto_post,
+    toggle_schedule_item_outro,
     update_brand_identity,
     update_wiki_page,
     upsert_channel,
     upsert_pillar,
     upsert_schedule_item,
 )
+from app.fab16.social_analytics import (
+    get_social_analytics_report,
+    log_fab16_event,
+    propose_social_learning_patch,
+    sync_social_analytics_to_clickhouse,
+)
 from app.fab16.storage import load_brand, subscribe_brand, unsubscribe_brand
 
-fab16_router = APIRouter(prefix="/api/brands", tags=["fab16"])
+fab16_router = APIRouter(
+    prefix="/api/brands",
+    tags=["fab16"],
+    dependencies=[Depends(resolve_request_auth)],
+)
+
+
+class CreateMcpKeyPayload(BaseModel):
+    name: str = "MCP Agent Key"
+
+
+@fab16_router.get("/auth/me")
+async def get_auth_me(request: Request):
+    ident = resolve_request_auth(request)
+    return ident.model_dump()
+
+
+@fab16_router.get("/auth/keys")
+async def get_auth_mcp_keys(request: Request):
+    ident = resolve_request_auth(request)
+    return {"keys": list_mcp_api_keys(ident)}
+
+
+@fab16_router.post("/auth/keys")
+async def post_auth_mcp_key(req: CreateMcpKeyPayload, request: Request):
+    ident = resolve_request_auth(request)
+    return create_mcp_api_key(req.name, ident)
+
+
+@fab16_router.delete("/auth/keys/{key_id}")
+async def delete_auth_mcp_key(key_id: str, request: Request):
+    ident = resolve_request_auth(request)
+    deleted = revoke_mcp_api_key(key_id, ident)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="API key not found")
+    return {"revoked": True, "id": key_id}
+
+
+@fab16_router.get("/analytics/social")
+async def get_social_analytics(
+    brand_id: str | None = None,
+    platform: str | None = None,
+    days: int = 30,
+):
+    return await get_social_analytics_report(
+        brand_id=brand_id,
+        platform=platform,
+        days=days,
+    )
+
+
+@fab16_router.post("/analytics/social/sync")
+async def post_sync_social_analytics(brand_id: str | None = None):
+    return await sync_social_analytics_to_clickhouse(fallback_brand_id=brand_id)
 
 
 @fab16_router.post("/intake/analyze")
@@ -104,6 +180,17 @@ async def post_refresh_brand_competitors(brand_id: str, query: str | None = None
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@fab16_router.post("/{brand_id}/logo/refresh")
+async def post_refresh_brand_logo(brand_id: str, url: str | None = None):
+    try:
+        updated = await refresh_brand_logo(brand_id, url=url)
+        return updated.model_dump()
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Brand not found")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @fab16_router.post("/{brand_id}/schedule/generate-batch")
 async def post_generate_schedule_batch(brand_id: str, req: BatchGenerateRequest):
     try:
@@ -128,9 +215,10 @@ async def get_brands(limit: int = 30):
 
 
 @fab16_router.post("")
-async def post_create_brand(req: CreateBrandRequest):
+async def post_create_brand(req: CreateBrandRequest, request: Request):
     try:
-        brand = await create_brand_brain(req)
+        ident = resolve_request_auth(request)
+        brand = await create_brand_brain(req, owner_id=ident.user_id, org_id=ident.org_id)
         return brand.model_dump()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -142,6 +230,35 @@ async def get_brand(brand_id: str):
         return get_brand_or_raise(brand_id).model_dump()
     except KeyError:
         raise HTTPException(status_code=404, detail="Brand not found")
+
+
+@fab16_router.delete("/{brand_id}")
+async def delete_brand_route(brand_id: str):
+    try:
+        return await delete_brand_brain(brand_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Brand not found")
+
+
+class RecreateBrandPayload(BaseModel):
+    scope: str = "identity"  # "identity" | "full"
+    instruction: str | None = None
+
+
+@fab16_router.post("/{brand_id}/recreate")
+async def post_recreate_brand(brand_id: str, req: RecreateBrandPayload):
+    try:
+        scope = "full" if req.scope == "full" else "identity"
+        updated = await recreate_brand_brain(
+            brand_id,
+            scope=scope,
+            instruction=req.instruction,
+        )
+        return updated.model_dump()
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Brand not found")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @fab16_router.get("/{brand_id}/events")
@@ -306,6 +423,36 @@ async def post_upsert_schedule(brand_id: str, req: UpsertScheduleItemRequest):
         raise HTTPException(status_code=404, detail=str(exc))
 
 
+@fab16_router.post("/{brand_id}/campaigns")
+async def post_create_campaign(brand_id: str, req: CreateCampaignRequest):
+    try:
+        return await create_brand_campaign(brand_id, req)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@fab16_router.patch("/{brand_id}/auto-post")
+async def patch_brand_auto_post(brand_id: str, req: ToggleAutoPostRequest):
+    try:
+        return await toggle_brand_auto_post(brand_id, req)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@fab16_router.post("/{brand_id}/auto-post/sync")
+async def post_sync_brand_auto_post(brand_id: str, timezone: str = "Europe/Berlin"):
+    try:
+        return await sync_brand_autopost(brand_id, timezone_name=timezone)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @fab16_router.delete("/{brand_id}/schedule/{item_id}")
 async def delete_schedule_route(brand_id: str, item_id: str):
     try:
@@ -326,11 +473,39 @@ async def post_generate_schedule_item(brand_id: str, item_id: str):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@fab16_router.patch("/{brand_id}/schedule/{item_id}/outro")
+async def patch_schedule_item_outro(brand_id: str, item_id: str, req: ToggleItemOutroRequest):
+    try:
+        updated = await toggle_schedule_item_outro(brand_id, item_id, req)
+        return updated.model_dump()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @fab16_router.post("/{brand_id}/judge")
 async def post_judge_content(brand_id: str, req: JudgeContentRequest):
     try:
         verdict = await run_brand_judge(brand_id, req)
+        log_fab16_event(
+            event_type="taste_judge",
+            brand_id=brand_id,
+            channel=req.channel,
+            score=float(verdict.score),
+            meta={"escalation": verdict.escalation},
+        )
         return verdict.model_dump()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@fab16_router.post("/{brand_id}/analytics/learn")
+async def post_brand_analytics_learn(brand_id: str):
+    try:
+        return await propose_social_learning_patch(brand_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:

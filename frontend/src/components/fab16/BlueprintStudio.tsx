@@ -29,6 +29,9 @@ import {
   draftBlueprintApi,
   refineBlueprintApi,
 } from "../../lib/fab16Api";
+import { normalizeHex, relativeLuminance } from "../../lib/brandTheme";
+import AuthHeaderControls from "./AuthHeaderControls";
+import BrandLogo from "./BrandLogo";
 
 interface BlueprintStudioProps {
   initialQuery: string;
@@ -36,6 +39,7 @@ interface BlueprintStudioProps {
 
 const ALL_CHANNELS: ContentChannel[] = [
   "vectorreel",
+  "ig_carousel",
   "x_thread",
   "linkedin",
   "reddit",
@@ -86,7 +90,7 @@ export default function BlueprintStudio({ initialQuery }: BlueprintStudioProps) 
       const defaults: Record<string, string | string[]> = {};
       for (const q of res.questions || []) {
         if (q.kind === "channels") {
-          defaults[q.id] = ["vectorreel", "x_thread", "linkedin", "reddit"];
+          defaults[q.id] = ["vectorreel", "ig_carousel", "x_thread", "linkedin", "reddit"];
         }
       }
       setAnswers(defaults);
@@ -124,7 +128,7 @@ export default function BlueprintStudio({ initialQuery }: BlueprintStudioProps) 
       const selectedChannels: ContentChannel[] =
         Array.isArray(rawChans) && rawChans.length > 0
           ? (rawChans.filter((c) => validSet.has(c as ContentChannel)) as ContentChannel[])
-          : ["vectorreel", "x_thread", "linkedin", "reddit", "article"];
+          : ["vectorreel", "ig_carousel", "x_thread", "linkedin", "reddit", "article"];
 
       const bp = await draftBlueprintApi({
         name: chosenName.trim() || intake?.inferred_name || undefined,
@@ -224,7 +228,8 @@ export default function BlueprintStudio({ initialQuery }: BlueprintStudioProps) 
 
   const plateColors = useMemo(() => {
     const cols = blueprint?.tokens.colors || [];
-    const byRole = (r: string, fb: string) => cols.find((c) => c.role === r)?.hex || fb;
+    const byRole = (r: string, fb: string) =>
+      normalizeHex(cols.find((c) => c.role === r)?.hex, fb);
     return {
       canvas: byRole("canvas", "#0B0E14"),
       surface: byRole("surface", "#121620"),
@@ -234,9 +239,7 @@ export default function BlueprintStudio({ initialQuery }: BlueprintStudioProps) 
     };
   }, [blueprint]);
 
-  const isLightPlate =
-    plateColors.canvas.toLowerCase().startsWith("#f") ||
-    plateColors.canvas.toLowerCase().startsWith("#e");
+  const isLightPlate = relativeLuminance(plateColors.canvas) > 0.45;
 
   const activeStep =
     phase === "compiling"
@@ -295,7 +298,7 @@ export default function BlueprintStudio({ initialQuery }: BlueprintStudioProps) 
             ))}
           </div>
 
-          <div className="w-20" />
+          <AuthHeaderControls />
         </div>
       </header>
 
@@ -500,7 +503,7 @@ export default function BlueprintStudio({ initialQuery }: BlueprintStudioProps) 
                                   <span
                                     key={i}
                                     className="w-4 h-4 rounded-full border border-white/20"
-                                    style={{ backgroundColor: hex }}
+                                    style={{ backgroundColor: normalizeHex(hex) }}
                                   />
                                 ))}
                               </div>
@@ -653,15 +656,25 @@ export default function BlueprintStudio({ initialQuery }: BlueprintStudioProps) 
                   }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span
-                      className="px-2.5 py-1 rounded-lg text-xs font-mono font-bold uppercase tracking-widest"
-                      style={{
-                        backgroundColor: plateColors.accent,
-                        color: isLightPlate ? "#FFFFFF" : "#090A0D",
-                      }}
-                    >
-                      {blueprint.tokens.logo_mark_text || blueprint.name}
-                    </span>
+                    <div className="flex items-center gap-2.5">
+                      <BrandLogo
+                        name={blueprint.name}
+                        logoUrl={blueprint.tokens.logo_url}
+                        logoSvg={blueprint.tokens.logo_svg}
+                        domainUrl={blueprint.domain_url}
+                        accentHex={plateColors.accent}
+                        size="md"
+                      />
+                      <span
+                        className="px-2.5 py-1 rounded-lg text-xs font-mono font-bold uppercase tracking-widest"
+                        style={{
+                          backgroundColor: plateColors.accent,
+                          color: isLightPlate ? "#FFFFFF" : "#090A0D",
+                        }}
+                      >
+                        {blueprint.tokens.logo_mark_text || blueprint.name}
+                      </span>
+                    </div>
                     <span
                       className="inline-flex items-center gap-1.5 text-[11px] font-mono"
                       style={{ color: plateColors.muted }}
@@ -684,26 +697,29 @@ export default function BlueprintStudio({ initialQuery }: BlueprintStudioProps) 
 
                   {/* Palette Swatches */}
                   <div className="mt-6 grid grid-cols-3 sm:grid-cols-6 gap-2">
-                    {blueprint.tokens.colors.slice(0, 6).map((c) => (
-                      <div key={c.id}>
-                        <div
-                          className="h-8 rounded-lg border"
-                          style={{
-                            backgroundColor: c.hex,
-                            borderColor: isLightPlate
-                              ? "rgba(0,0,0,0.14)"
-                              : "rgba(255,255,255,0.16)",
-                          }}
-                          title={`${c.name} (${c.role})`}
-                        />
-                        <div
-                          className="mt-1 text-[9px] font-mono truncate"
-                          style={{ color: plateColors.muted }}
-                        >
-                          {c.role} · {c.hex}
+                    {blueprint.tokens.colors.slice(0, 6).map((c) => {
+                      const safeHex = normalizeHex(c.hex, "#F5C518");
+                      return (
+                        <div key={c.id}>
+                          <div
+                            className="h-8 rounded-lg border"
+                            style={{
+                              backgroundColor: safeHex,
+                              borderColor: isLightPlate
+                                ? "rgba(0,0,0,0.14)"
+                                : "rgba(255,255,255,0.16)",
+                            }}
+                            title={`${c.name} (${c.role}) · ${safeHex}`}
+                          />
+                          <div
+                            className="mt-1 text-[9px] font-mono truncate"
+                            style={{ color: plateColors.muted }}
+                          >
+                            {c.role} · {safeHex}
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
 
                   <div

@@ -119,3 +119,13 @@ input[type="range"].vr-scrubber::-webkit-slider-thumb {
   background: rgba(255, 255, 255, 0.12);
   border-radius: 999px;
 }
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Minimal Header-Scoped Brand Center Shell
+   Keeps the workspace body crisp neutral dark obsidian (#080A0E) so green
+   postable cards, amber selections, and dark surfaces never clash — while the
+   sticky top header carries each brand's logo, palette strip & accent tab.
+   ──────────────────────────────────────────────────────────────────────────── */
+.brand-center-shell {
+  background-color: #080a0e;
+}

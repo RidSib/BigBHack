@@ -13,7 +13,7 @@ from google import genai
 from google.genai import types
 
 from app.config import settings
-from app.models import ReelProject, ReelReview, ReviewIssue, THEME_PRESETS, TransitionType
+from app.models import ReelProject, ReelReview, ReviewIssue, THEME_PRESETS, TransitionType, VisualType
 from app.services.renderer_svc import (
     _hex_to_rgb,
     _invert_dark_ink_for_dark_theme,
@@ -28,14 +28,19 @@ class _VisionIssue(BaseModel):
     issue: str
     suggestion: str = ""
     suggested_espresso_prompt: str | None = None
+    suggested_visual_type: VisualType | None = None
+    suggested_narration: str | None = None
     suggested_transition: TransitionType | None = None
 
 
 class _VisionReviewOut(BaseModel):
-    score: float = Field(description="Overall quality score from 1.0 to 10.0")
+    visual_craft: float = Field(description="1.0 to 10.0: crispness, rich color contrast, zero silhouettes/white-boxes/overlaps/clipping")
+    data_alignment: float = Field(description="1.0 to 10.0: chart/map accuracy, exact spoken-to-printed number sync, visual relevance to narration")
+    voice_soul: float = Field(description="1.0 to 10.0: natural human storytelling rhythm, warmth, contractions, zero corporate brochure stiffness")
+    flow_cohesion: float = Field(description="1.0 to 10.0: palette consistency across all scenes and logical beat-to-beat visual transitions")
     verdict: str = Field(description="Crisp 6 to 12 word director summary")
     visual_cohesion: str = Field(description="1 short sentence on how well the scenes visually connect")
-    pacing_note: str = Field(description="1 short sentence on script rhythm and timing")
+    pacing_note: str = Field(description="1 short sentence on script rhythm and voiceover soul")
     transition_note: str = Field(description="1 short sentence on beat-to-beat continuity")
     issues: list[_VisionIssue] = Field(default_factory=list)
 
@@ -90,10 +95,10 @@ def _build_contact_sheet_png(reel: ReelProject, reel_dir: Path) -> bytes:
                     sec_img = None
 
             if sec_img is not None and sc.composition == "duet_versus":
-                # Render side-by-side diagonal pair in contact sheet!
-                for idx_p, (im_p, off_x, off_y) in enumerate([(img, -64, -26), (sec_img, 64, 34)]):
+                # Render crisp, bold side-by-side diagonal pair in contact sheet!
+                for idx_p, (im_p, off_x, off_y) in enumerate([(img, -66, -24), (sec_img, 70, 32)]):
                     w, h = im_p.size
-                    sc_f = min(155 / max(w, 1), 155 / max(h, 1))
+                    sc_f = min(182 / max(w, 1), 182 / max(h, 1))
                     r_im = im_p.resize((max(1, int(w * sc_f)), max(1, int(h * sc_f))), Image.Resampling.BILINEAR)
                     px = x0 + tile // 2 + off_x - r_im.width // 2
                     py = y0 + 42 + (tile - 52) // 2 + off_y - r_im.height // 2
@@ -168,12 +173,24 @@ Mood: {reel.mood}
 Scenes:
 {scenes_summary}
 
-Evaluate honestly and concisely:
-1. Visual clarity & legibility of the rendered SVGs (flag tiny/cramped text, blank frames, or off-topic graphics).
+Evaluate honestly and concisely using this calibrated 1–10 editorial rubric, AND provide concrete repair instructions when any fixable defect lowers quality:
+
+SCORING CALIBRATION (FOLLOW STRICTLY):
+- **9.0–10.0:** Broadcast-grade editorial craft — crisp colorful multi-detail visuals, zero overlaps/misfires, exact spoken-to-chart number alignment, soulful human narration, cohesive palette & transitions.
+- **8.0–8.9:** Strong, publish-ready Short — clear cohesive vector art, accurate chart/map data, lively human narration with real rhythm, at most minor stylistic tweaks.
+- **7.0–7.9:** Good draft with 1–2 concrete visual, orientation, or script-tone opportunities worth polishing in Pass 2.
+- **5.0–6.9:** Noticeable visual defects (plain dark silhouettes, inaccurate chart bars, cluttered/overlapping props, off-topic misfires) OR stiff corporate brochure narration.
+- **< 5.0:** Blank, broken, unreadable, or completely off-topic frames.
+
+CHECKLIST:
+1. Visual clarity, illustration detail & data accuracy of the rendered SVGs (flag flat dark silhouettes lacking contrast/details, inaccurate chart bars, spoken-vs-printed number mismatches, off-topic/misfired props, tiny/cramped text, or overlapping/occluded objects).
 2. Narrative & visual continuity between consecutive scenes (suggest a better `suggested_transition` from zoom_through, pan_left, morph_lift, wipe_reveal if a cut feels disconnected).
-3. Audio/script rhythm and mood fit.
-4. Keep `issues` focused (0 to 3 high-value actionable items max).
-5. Use `severity: "fix"` + a concrete isolated single-object `suggested_espresso_prompt` ONLY if a scene genuinely failed visually (e.g. turned into a flat featureless colored blob, garbled gibberish text, or blank image) so our pipeline can automatically heal that scene! Otherwise use `"info"` or `"warn"`."""
+3. Voiceover soul & human rhythm: check whether any `narration` sounds like stiff B2B brochure copy or flat corporate prose. If a line feels robotic/soulless OR disagrees with a chart number, provide a warmer, punchier 12-17 word spoken rewrite in `suggested_narration` (with contractions & natural 2-beat cadence)!
+4. Keep `issues` focused (0 to 3 highest-impact actionable items max; if the reel already looks crisp and soulful at 8.5+, it's fine to return 0-1 minor `info` notes!).
+5. **ACTIONABLE AUTO-REPAIRS:** Whenever a scene lowers the score (`severity: "fix"` or `"warn"`), ALWAYS populate:
+   - `suggested_espresso_prompt`: a vivid, **multi-colored**, concrete isolated SINGLE physical object prompt (2-3 contrasting colors + explicit visible details, NEVER "matte black" silhouettes, flat cards, or two objects in one prompt!) OR an improved clean chart prompt (and set `suggested_visual_type` if switching type helps).
+   - `suggested_narration`: whenever a line sounds dry, corporate, soulless, or mismatches a chart figure.
+   - `suggested_transition`: whenever a cut lacks visual continuity."""
 
     client = genai.Client(api_key=settings.gemini_api_key)
     resp = client.models.generate_content(
@@ -215,14 +232,29 @@ Evaluate honestly and concisely:
                 issue=it.issue,
                 suggestion=it.suggestion,
                 suggested_espresso_prompt=it.suggested_espresso_prompt,
+                suggested_visual_type=it.suggested_visual_type,
+                suggested_narration=it.suggested_narration,
                 auto_applied=auto_applied,
             )
         )
 
     elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+    # Weighted 4-axis composite score prevents flat single-number anchoring and honestly rewards real fixes!
+    def _clamp(v: float) -> float:
+        return max(1.0, min(10.0, float(v)))
+
+    composite = (
+        0.35 * _clamp(parsed.visual_craft)
+        + 0.25 * _clamp(parsed.data_alignment)
+        + 0.25 * _clamp(parsed.voice_soul)
+        + 0.15 * _clamp(parsed.flow_cohesion)
+    )
+    unfixed_critical = sum(1 for i in merged_issues if i.severity == "fix" and not i.auto_applied)
+    composite = max(1.0, min(10.0, composite - 0.8 * unfixed_critical))
+
     return ReelReview(
         status="ready",
-        score=round(max(1.0, min(10.0, parsed.score)), 1),
+        score=round(composite, 1),
         verdict=parsed.verdict,
         visual_cohesion=parsed.visual_cohesion,
         pacing_note=parsed.pacing_note,

@@ -20,14 +20,44 @@ from app.services.music_svc import music_path_for, pick_appropriate_track
 VIDEO_W = 1080
 VIDEO_H = 1920
 FPS = 30
-SCENE_BREATH_S = 0.24  # Natural narrator breath between beats
+SCENE_BREATH_S = 0.12  # Crisp natural handoff between continuous vocal beats
 TAIL_OUTRO_S = 0.55    # Gentle ambient ring-out at the end of the reel
 TRANSITION_FRAMES = 12  # 0.40s smooth crossfade + slide dissolve in MP4
 
 
 def _hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
-    h = hex_str.lstrip("#")
+    h = (hex_str or "").strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) != 6 or not all(c in "0123456789abcdefABCDEF" for c in h):
+        return (20, 20, 19)
     return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def _is_dark_rgb(rgb: tuple[int, int, int]) -> bool:
+    r, g, b = rgb
+    return (0.299 * r + 0.587 * g + 0.114 * b) < 138
+
+
+def _contrast_ink(hex_str: str) -> str:
+    return "#FFFFFF" if _is_dark_rgb(_hex_to_rgb(hex_str)) else "#141413"
+
+
+def resolve_reel_theme(reel: ReelProject) -> dict[str, str]:
+    """Merge brand's exact color palette over the base preset so every brand's reels look unmistakably theirs."""
+    base = dict(THEME_PRESETS.get(reel.theme, THEME_PRESETS["vox"]))
+    pal = reel.brand_palette or {}
+    if not pal:
+        return base
+    for key in ("bg", "surface", "ink", "muted", "accent", "accent_ink", "border", "caption_bg", "caption_ink", "caption_highlight"):
+        val = (pal.get(key) or "").strip()
+        if re.match(r"^#[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?$", val):
+            base[key] = val
+    if pal.get("accent") and not pal.get("accent_ink"):
+        base["accent_ink"] = _contrast_ink(base["accent"])
+    if pal.get("accent") and not pal.get("caption_highlight"):
+        base["caption_highlight"] = base["accent"]
+    return base
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -168,10 +198,33 @@ def extract_map_markers(svg_text: str) -> list[MapMarker]:
     return markers
 
 
-def rasterize_map_png_sync(svg_text: str, out_png: Path, width: int = 1400) -> list[MapMarker]:
-    """Rasterize map cleanly onto crisp white, trim unused empty outer margins, and project markers to exact pixel %."""
+def rasterize_map_png_sync(
+    svg_text: str,
+    out_png: Path,
+    width: int = 1400,
+    transparent: bool = False,
+) -> list[MapMarker]:
+    """Rasterize heavy SVGs to HiDPI PNG: opaque crisp white for maps, full alpha transparency for drawings."""
     png_bytes = resvg_py.svg_to_bytes(svg_string=svg_text, width=width)
     raw = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+
+    if transparent:
+        # Preserve crisp alpha transparency for detailed non-map vector drawings (>120KB)!
+        arr = np.array(raw)
+        non_empty = arr[:, :, 3] > 12
+        ys, xs = np.where(non_empty)
+        rw, rh = raw.size
+        x0, y0, x1, y1 = 0, 0, rw, rh
+        if len(xs) > 40 and len(ys) > 40:
+            pad_x = max(16, int((int(xs.max()) - int(xs.min())) * 0.04))
+            pad_y = max(16, int((int(ys.max()) - int(ys.min())) * 0.04))
+            x0 = max(0, int(xs.min()) - pad_x)
+            y0 = max(0, int(ys.min()) - pad_y)
+            x1 = min(rw, int(xs.max()) + pad_x)
+            y1 = min(rh, int(ys.max()) + pad_y)
+        cropped = raw.crop((x0, y0, x1, y1))
+        cropped.save(out_png, format="PNG", optimize=True)
+        return []
 
     # Flatten onto pure crisp white (#FFFFFF) so map cutouts & paper blend seamlessly with ZERO jagged edges
     white_bg = Image.new("RGBA", raw.size, (255, 255, 255, 255))
@@ -553,88 +606,293 @@ def _build_scene_backdrop(
     theme: dict[str, str],
     scene: Scene,
     total_scenes: int,
+    visual_format: str = "full_bleed",
 ) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    bg_rgb = _hex_to_rgb(theme["bg"])
+    ink_rgb = _hex_to_rgb(theme["ink"])
+    accent_rgb = _hex_to_rgb(theme["accent"])
+    surface_rgb = _hex_to_rgb(theme["surface"])
+    border_rgb = _hex_to_rgb(theme["border"])
+
+    img = Image.new("RGB", (VIDEO_W, VIDEO_H), bg_rgb)
+    draw = ImageDraw.Draw(img)
+    is_dark = _is_dark_rgb(bg_rgb)
+
+    def _mix(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+        return (
+            int(round(c1[0] * (1 - t) + c2[0] * t)),
+            int(round(c1[1] * (1 - t) + c2[1] * t)),
+            int(round(c1[2] * (1 - t) + c2[2] * t)),
+        )
+
+    fmt = visual_format or "full_bleed"
+
+    if fmt == "editorial_card":
+        dot_rgb = _mix(bg_rgb, ink_rgb, 0.14)
+        for gx in range(36, VIDEO_W, 48):
+            for gy in range(36, VIDEO_H, 48):
+                draw.ellipse((gx - 1, gy - 1, gx + 1, gy + 1), fill=dot_rgb)
+        stage_x0, stage_y0, stage_x1, stage_y1 = 72, 196, VIDEO_W - 72, 1344
+        card_fill = (255, 255, 255) if scene.visual_type == "map" else surface_rgb
+        shadow_offset = 14
+        shadow_col = accent_rgb if is_dark else border_rgb
+        draw.rounded_rectangle(
+            (stage_x0 + shadow_offset, stage_y0 + shadow_offset, stage_x1 + shadow_offset, stage_y1 + shadow_offset),
+            radius=32,
+            fill=shadow_col,
+        )
+        draw.rounded_rectangle(
+            (stage_x0, stage_y0, stage_x1, stage_y1),
+            radius=32,
+            fill=card_fill,
+            outline=border_rgb,
+            width=5,
+        )
+        return img, (stage_x0, stage_y0, stage_x1, stage_y1)
+
+    if fmt == "split_poster":
+        # Asymmetric editorial color-blocked poster — bold top accent ribbon + side bar, open frameless canvas
+        band_col = _mix(bg_rgb, accent_rgb, 0.14 if is_dark else 0.16)
+        draw.rectangle((0, 0, VIDEO_W, 420), fill=band_col)
+        draw.rectangle((0, 0, 26, VIDEO_H), fill=accent_rgb)
+        draw.line((56, 420, VIDEO_W - 56, 420), fill=_mix(bg_rgb, accent_rgb, 0.45), width=3)
+        # Subtle lower panel tint
+        draw.rectangle((26, 1390, VIDEO_W, VIDEO_H), fill=_mix(bg_rgb, surface_rgb, 0.55))
+        stage_x0, stage_y0, stage_x1, stage_y1 = 56, 156, VIDEO_W - 56, 1364
+        if scene.visual_type == "map":
+            draw.rounded_rectangle((stage_x0, stage_y0, stage_x1, stage_y1), radius=24, fill=(255, 255, 255))
+        return img, (stage_x0, stage_y0, stage_x1, stage_y1)
+
+    if fmt == "kinetic_type":
+        # Bold magazine editorial canvas with giant subtle watermarked headline motif + precision corner ticks
+        wm_col = _mix(bg_rgb, ink_rgb, 0.065 if is_dark else 0.055)
+        wm_font = _load_font(168, bold=True)
+        hl_words = (scene.headline or "").upper().split()[:3]
+        for wi, w in enumerate(hl_words):
+            draw.text((48, 120 + wi * 210), w, font=wm_font, fill=wm_col)
+        # Editorial top & bottom accent rule
+        draw.rectangle((64, 92, VIDEO_W - 64, 100), fill=accent_rgb)
+        # Minimal architectural corner registration marks
+        tk = _mix(bg_rgb, accent_rgb, 0.72)
+        for cx, cy, sx, sy in [(64, 152, 1, 1), (VIDEO_W - 64, 152, -1, 1), (64, 1368, 1, -1), (VIDEO_W - 64, 1368, -1, -1)]:
+            draw.line((cx, cy, cx + sx * 42, cy), fill=tk, width=5)
+            draw.line((cx, cy, cx, cy + sy * 42), fill=tk, width=5)
+        stage_x0, stage_y0, stage_x1, stage_y1 = 56, 156, VIDEO_W - 56, 1364
+        if scene.visual_type == "map":
+            draw.rounded_rectangle((stage_x0 + 14, stage_y0 + 14, stage_x1 - 14, stage_y1 - 14), radius=22, fill=(255, 255, 255))
+        return img, (stage_x0, stage_y0, stage_x1, stage_y1)
+
+    if fmt == "spotlight_stage":
+        # Soft radial brand spotlight halo floating directly on seamless canvas
+        halo = Image.new("RGBA", (VIDEO_W, VIDEO_H), (0, 0, 0, 0))
+        hdraw = ImageDraw.Draw(halo)
+        cx, cy = VIDEO_W // 2, 760
+        ar, ag, ab = accent_rgb
+        for r, alpha in [(520, 26), (400, 38), (290, 52), (185, 62)]:
+            hdraw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(ar, ag, ab, alpha))
+        halo = halo.filter(ImageFilter.GaussianBlur(radius=64))
+        img = Image.alpha_composite(img.convert("RGBA"), halo).convert("RGB")
+        draw = ImageDraw.Draw(img)
+        # Subtle orbital ring
+        ring_col = _mix(bg_rgb, accent_rgb, 0.25)
+        draw.ellipse((cx - 430, cy - 430, cx + 430, cy + 430), outline=ring_col, width=2)
+        stage_x0, stage_y0, stage_x1, stage_y1 = 44, 146, VIDEO_W - 44, 1374
+        if scene.visual_type == "map":
+            draw.rounded_rectangle((stage_x0 + 20, stage_y0 + 20, stage_x1 - 20, stage_y1 - 20), radius=28, fill=(255, 255, 255))
+        return img, (stage_x0, stage_y0, stage_x1, stage_y1)
+
+    # Default: `full_bleed` — clean modern borderless full-canvas stage with subtle accent ambient glow
+    glow = Image.new("RGBA", (VIDEO_W, VIDEO_H), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    ar, ag, ab = accent_rgb
+    gdraw.ellipse((-220, -180, 680, 720), fill=(ar, ag, ab, 38 if is_dark else 26))
+    gdraw.ellipse((VIDEO_W - 620, VIDEO_H - 760, VIDEO_W + 240, VIDEO_H + 120), fill=(ar, ag, ab, 32 if is_dark else 22))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=90))
+    img = Image.alpha_composite(img.convert("RGBA"), glow).convert("RGB")
+    draw = ImageDraw.Draw(img)
+    grid_col = _mix(bg_rgb, ink_rgb, 0.06)
+    for gx in range(0, VIDEO_W, 90):
+        draw.line((gx, 0, gx, VIDEO_H), fill=grid_col, width=1)
+    for gy in range(0, VIDEO_H, 90):
+        draw.line((0, gy, VIDEO_W, gy), fill=grid_col, width=1)
+    stage_x0, stage_y0, stage_x1, stage_y1 = 36, 134, VIDEO_W - 36, 1384
+    if scene.visual_type == "map":
+        draw.rounded_rectangle((stage_x0 + 24, stage_y0 + 24, stage_x1 - 24, stage_y1 - 24), radius=26, fill=(255, 255, 255))
+    return img, (stage_x0, stage_y0, stage_x1, stage_y1)
+
+
+def _load_logo_rgba(logo_url: str | None, logo_svg: str | None = None, max_dim: int = 240) -> Image.Image | None:
+    """Fetch or rasterize a brand logo into a crisp RGBA Pillow image (supports PNG/JPG/WebP/SVG URLs & inline SVG)."""
+    import base64
+    import urllib.request
+
+    def _from_svg(svg_str: str) -> Image.Image | None:
+        try:
+            png_bytes = resvg_py.svg_to_bytes(svg_string=svg_str, width=max_dim * 2)
+            im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+            return _fit_image(im, max_dim, max_dim)
+        except Exception:
+            return None
+
+    if logo_url:
+        try:
+            if logo_url.startswith("data:image/svg+xml"):
+                if ";base64," in logo_url:
+                    raw = base64.b64decode(logo_url.split(";base64,", 1)[1]).decode("utf-8", errors="ignore")
+                    im = _from_svg(raw)
+                    if im:
+                        return im
+            elif logo_url.startswith("data:image/"):
+                if ";base64," in logo_url:
+                    raw = base64.b64decode(logo_url.split(";base64,", 1)[1])
+                    return _fit_image(Image.open(io.BytesIO(raw)).convert("RGBA"), max_dim, max_dim)
+            elif logo_url.startswith(("http://", "https://")):
+                req = urllib.request.Request(logo_url, headers={"User-Agent": "Fab16BrandStudio/1.0"})
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    raw = resp.read()
+                if "svg" in ctype or logo_url.lower().split("?")[0].endswith(".svg") or raw.lstrip().startswith(b"<svg"):
+                    im = _from_svg(raw.decode("utf-8", errors="ignore"))
+                    if im:
+                        return im
+                else:
+                    return _fit_image(Image.open(io.BytesIO(raw)).convert("RGBA"), max_dim, max_dim)
+        except Exception:
+            pass
+
+    if logo_svg and "<svg" in logo_svg:
+        return _from_svg(logo_svg)
+    return None
+
+
+def _pick_logo_pedestal_bg(
+    logo_img: Image.Image | None,
+    accent_rgb: tuple[int, int, int],
+    surface_rgb: tuple[int, int, int],
+) -> tuple[int, int, int]:
+    """Choose a crisp high-contrast pedestal backing for any brand logo (white SVG cutouts OR dark logos)."""
+    if logo_img is None:
+        return accent_rgb if _is_dark_rgb(accent_rgb) else (21, 25, 36)
+    arr = np.array(logo_img.convert("RGBA"))
+    opaque = arr[:, :, 3] > 40
+    if not np.any(opaque):
+        return accent_rgb if _is_dark_rgb(accent_rgb) else (21, 25, 36)
+    lum = (
+        0.299 * arr[opaque, 0].astype(np.float32)
+        + 0.587 * arr[opaque, 1].astype(np.float32)
+        + 0.114 * arr[opaque, 2].astype(np.float32)
+    )
+    if float(np.mean(lum)) > 165.0:
+        # Light / white logo (e.g. Allez-Hopp, Almedia): rich brand accent or deep obsidian backing
+        return accent_rgb if _is_dark_rgb(accent_rgb) else (21, 25, 36)
+    # Dark / vibrant opaque logo: crisp pure white backing
+    return (255, 255, 255)
+
+
+def _render_brand_outro_frame(
+    reel: ReelProject,
+    theme: dict[str, str],
+    local_t: float,
+    outro_dur: float,
+    logo_img: Image.Image | None,
+) -> Image.Image:
+    """Render a clean, high-craft animated Brand Promo Outro cut (logo + brand name + tagline + CTA pill)."""
     bg_rgb = _hex_to_rgb(theme["bg"])
     ink_rgb = _hex_to_rgb(theme["ink"])
     muted_rgb = _hex_to_rgb(theme["muted"])
     accent_rgb = _hex_to_rgb(theme["accent"])
     accent_ink_rgb = _hex_to_rgb(theme["accent_ink"])
     surface_rgb = _hex_to_rgb(theme["surface"])
-    border_rgb = _hex_to_rgb(theme["border"])
+    is_dark = _is_dark_rgb(bg_rgb)
 
     img = Image.new("RGB", (VIDEO_W, VIDEO_H), bg_rgb)
+    # Soft centered accent aura
+    aura = Image.new("RGBA", (VIDEO_W, VIDEO_H), (0, 0, 0, 0))
+    ad = ImageDraw.Draw(aura)
+    ar, ag, ab = accent_rgb
+    ad.ellipse((140, 420, VIDEO_W - 140, 1420), fill=(ar, ag, ab, 54 if is_dark else 38))
+    aura = aura.filter(ImageFilter.GaussianBlur(radius=96))
+    img = Image.alpha_composite(img.convert("RGBA"), aura).convert("RGB")
     draw = ImageDraw.Draw(img)
 
-    is_dark = sum(bg_rgb) < 300
-    dot_rgb = (
-        tuple(min(255, c + 24) for c in bg_rgb)
-        if is_dark
-        else tuple(max(0, c - 20) for c in bg_rgb)
-    )
-    for gx in range(36, VIDEO_W, 48):
-        for gy in range(36, VIDEO_H, 48):
-            draw.ellipse((gx - 1, gy - 1, gx + 1, gy + 1), fill=dot_rgb)
+    enter = _ease_out_cubic(min(1.0, max(0.0, local_t) / 0.55))
+    cta_enter = _ease_out_cubic(min(1.0, max(0.0, local_t - 0.25) / 0.55))
+    shift_y = int(round((1.0 - enter) * 44))
 
-    font_pill = _load_font(28, bold=True)
-    font_head = _load_font(64, bold=True)
-    font_footer = _load_font(24, bold=False)
+    brand_name = (reel.brand_name or reel.title or "VectorReel").strip()
+    tagline = (reel.brand_tagline or "").strip()
+    cta_text = (reel.outro_cta or f"Discover {brand_name}").strip()
 
-    idx_label = f"SCENE {scene.index + 1:02d} / {total_scenes:02d}"
-    bx, by = 72, 128
-    bbox = draw.textbbox((0, 0), idx_label, font=font_pill)
-    pw = (bbox[2] - bbox[0]) + 36
-    ph = 52
-    draw.rounded_rectangle((bx, by, bx + pw, by + ph), radius=12, fill=accent_rgb)
-    draw.text((bx + 18, by + 10), idx_label, font=font_pill, fill=accent_ink_rgb)
+    cx = VIDEO_W // 2
+    logo_cy = 670 + shift_y
 
-    vtype_map = {
-        "drawing": "VECTOR + PHOTO" if scene.photo_url else "VECTOR ART",
-        "chart": "LIVE DATA CHART",
-        "map": "GEO MAP",
-        "diagram": "DIAGRAM",
-    }
-    vt_label = vtype_map.get(scene.visual_type, "VECTOR")
-    vbx = bx + pw + 18
-    vbbox = draw.textbbox((0, 0), vt_label, font=font_pill)
-    vpw = (vbbox[2] - vbbox[0]) + 34
-    draw.rounded_rectangle((vbx, by, vbx + vpw, by + ph), radius=12, outline=border_rgb, width=3)
-    draw.text((vbx + 17, by + 10), vt_label, font=font_pill, fill=ink_rgb)
-
-    head_lines = _wrap_text(draw, scene.headline.upper(), font_head, VIDEO_W - 144)[:2]
-    hy = 208
-    for line in head_lines:
-        draw.text((72, hy), line, font=font_head, fill=ink_rgb)
-        hy += 76
-
-    stage_x0, stage_y0, stage_x1, stage_y1 = 72, 400, VIDEO_W - 72, 1336
-    # Maps sit on crisp pure white paper so map cutouts blend seamlessly;
-    # Dark themes use a deep rich midnight slate card instead of blinding white so bright art & neon charts POP!
-    if scene.visual_type == "map":
-        card_fill = (255, 255, 255)
-    elif is_dark:
-        card_fill = tuple(min(255, c + 16) for c in bg_rgb)
-    else:
-        card_fill = (244, 236, 214)
-    shadow_offset = 14
-    shadow_col = accent_rgb if is_dark else border_rgb
+    # Smart high-contrast logo pedestal badge so BOTH white SVG cutouts AND dark logos pop crisply!
+    badge_r = 128
+    badge_bg = _pick_logo_pedestal_bg(logo_img, accent_rgb, surface_rgb)
     draw.rounded_rectangle(
-        (stage_x0 + shadow_offset, stage_y0 + shadow_offset, stage_x1 + shadow_offset, stage_y1 + shadow_offset),
-        radius=32,
-        fill=shadow_col,
-    )
-    draw.rounded_rectangle(
-        (stage_x0, stage_y0, stage_x1, stage_y1),
-        radius=32,
-        fill=card_fill,
-        outline=border_rgb,
+        (cx - badge_r, logo_cy - badge_r, cx + badge_r, logo_cy + badge_r),
+        radius=54,
+        fill=badge_bg,
+        outline=accent_rgb,
         width=5,
     )
+    if logo_img is not None:
+        fitted = _fit_image(logo_img, 180, 180)
+        img.paste(fitted, (cx - fitted.width // 2, logo_cy - fitted.height // 2), fitted)
+    else:
+        mono_font = _load_font(104, bold=True)
+        initials = "".join(w[0] for w in brand_name.split()[:2]).upper() or "B"
+        mb = draw.textbbox((0, 0), initials, font=mono_font)
+        draw.text(
+            (cx - (mb[2] - mb[0]) // 2, logo_cy - (mb[3] - mb[1]) // 2 - 10),
+            initials,
+            font=mono_font,
+            fill=(255, 255, 255) if _is_dark_rgb(badge_bg) else accent_rgb,
+        )
 
-    wm = "MADE WITH FAB16"
-    wbox = draw.textbbox((0, 0), wm, font=font_footer)
-    draw.text(((VIDEO_W - (wbox[2] - wbox[0])) // 2, VIDEO_H - 64), wm, font=font_footer, fill=muted_rgb)
+    # Brand Name
+    name_font = _load_font(78, bold=True)
+    name_lines = _wrap_text(draw, brand_name, name_font, VIDEO_W - 140)[:2]
+    ny = logo_cy + badge_r + 64
+    for line in name_lines:
+        bb = draw.textbbox((0, 0), line, font=name_font)
+        draw.text((cx - (bb[2] - bb[0]) // 2, ny), line, font=name_font, fill=ink_rgb)
+        ny += (bb[3] - bb[1]) + 18
 
-    return img, (stage_x0, stage_y0, stage_x1, stage_y1)
+    # Optional Brand Tagline
+    if tagline:
+        tag_font = _load_font(38, bold=False)
+        tlines = _wrap_text(draw, tagline, tag_font, VIDEO_W - 180)[:2]
+        ny += 10
+        for tl in tlines:
+            bb = draw.textbbox((0, 0), tl, font=tag_font)
+            draw.text((cx - (bb[2] - bb[0]) // 2, ny), tl, font=tag_font, fill=muted_rgb)
+            ny += (bb[3] - bb[1]) + 14
+
+    # High-contrast animated CTA pill
+    if cta_enter > 0.02:
+        cta_font = _load_font(44, bold=True)
+        cta_label = cta_text[:44]
+        cbb = draw.textbbox((0, 0), cta_label, font=cta_font)
+        cw = min(VIDEO_W - 120, (cbb[2] - cbb[0]) + 96)
+        ch = 104
+        cy_pill = max(ny + 56, 1140) + int(round((1.0 - cta_enter) * 32))
+        pulse = 1.0 + 0.015 * math.sin(local_t * 4.5)
+        pw = int(round(cw * pulse))
+        ph = int(round(ch * pulse))
+        draw.rounded_rectangle(
+            (cx - pw // 2, cy_pill, cx + pw // 2, cy_pill + ph),
+            radius=52,
+            fill=accent_rgb,
+        )
+        draw.text(
+            (cx - (cbb[2] - cbb[0]) // 2, cy_pill + (ph - (cbb[3] - cbb[1])) // 2 - 4),
+            cta_label,
+            font=cta_font,
+            fill=accent_ink_rgb,
+        )
+
+    return img
 
 
 def _clean_caption_timings(timings: list) -> list[tuple[str, float, float]]:
@@ -808,6 +1066,22 @@ def _draw_effect_overlay(
     frame.paste(ov, (cx0, cy0), ov)
 
 
+_PROMPT_STOPWORDS = {
+    "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "and", "or",
+    "from", "by", "as", "is", "are", "small", "large", "big", "modern", "vintage",
+    "sleek", "classic", "bright", "dark", "clean", "isolated", "minimal", "icon",
+    "red", "blue", "yellow", "green", "white", "black", "gold", "golden", "silver",
+}
+
+
+def _prompts_share_subject(a: str | None, b: str | None) -> bool:
+    if not a or not b:
+        return False
+    wa = {w for w in re.findall(r"[a-z0-9]{3,}", a.lower()) if w not in _PROMPT_STOPWORDS}
+    wb = {w for w in re.findall(r"[a-z0-9]{3,}", b.lower()) if w not in _PROMPT_STOPWORDS}
+    return bool(wa and wb and (wa & wb))
+
+
 def _render_single_scene_frame(
     scene: Scene,
     local_t: float,
@@ -902,41 +1176,26 @@ def _render_single_scene_frame(
     if scene.visual_type != "map" and scene.effect_overlay and scene.effect_overlay != "none":
         _draw_effect_overlay(frame, scene.effect_overlay, local_t, burst_env, clip_box, accent_rgb)
 
-    composition = scene.composition if (secondary_img is not None and photo_img is None and scene.visual_type == "drawing") else "solo"
+    # Never render overlapping foreground_backdrop ghosts or near-identical duplicate props!
+    allow_secondary = (
+        secondary_img is not None
+        and scene.visual_type == "drawing"
+        and scene.composition in ("duet_versus", "orbit_companion")
+        and not _prompts_share_subject(scene.espresso_prompt, scene.secondary_espresso_prompt)
+    )
+    composition = scene.composition if allow_secondary else "solo"
     sec_enter = _ease_out_cubic(max(0.0, min(1.0, (local_t - 0.28) / 0.55)))
 
-    # 1. Foreground/Backdrop multi-object depth layer behind primary hero
-    if secondary_img is not None and composition == "foreground_backdrop" and sec_enter > 0.01:
-        s_bg = secondary_img.filter(ImageFilter.GaussianBlur(radius=3))
-        spx = stage_cx - s_bg.width // 2 - int(dx * 0.4)
-        spy = stage_cy - s_bg.height // 2 - int(dy * 0.35) + int((1.0 - sec_enter) * 36)
-        _paste_clipped_rgba(frame, s_bg, spx, spy, clip_box, opacity=0.36 * sec_enter)
-
-    wipe_x_rel: float | None = None
-    if photo_img is not None:
-        if 0.25 <= p <= 0.48:
-            wipe_x_rel = _ease_in_out_cubic((p - 0.25) / 0.23)
-        elif 0.48 < p <= 0.68:
-            wipe_x_rel = 1.0
-        elif 0.68 < p <= 0.88:
-            wipe_x_rel = 1.0 - _ease_in_out_cubic((p - 0.68) / 0.20)
-        if wipe_x_rel is not None and wipe_x_rel > 0.01:
-            comp = art.copy()
-            split = int(comp.width * wipe_x_rel)
-            if split > 0:
-                comp.paste(photo_img.crop((0, 0, split, comp.height)), (0, 0))
-            art = comp
-
-    # Size & position primary hero based on solo vs multi-object shot composition
-    comp_scale = 0.66 if composition == "duet_versus" else (0.84 if composition == "orbit_companion" else 1.0)
+    # Size & position primary hero in cleanly separated zones (zero overlap between primary & secondary!)
+    comp_scale = 0.62 if composition == "duet_versus" else (0.74 if composition == "orbit_companion" else 1.0)
     nw = max(1, int(round(art.width * scale * comp_scale)))
     nh = max(1, int(round(art.height * scale * comp_scale)))
     scaled = art.resize((nw, nh), Image.Resampling.BILINEAR)
     if abs(rot_deg) > 0.15:
         scaled = scaled.rotate(-rot_deg, resample=Image.Resampling.BICUBIC, expand=True)
 
-    off_cx = -130 if composition == "duet_versus" else (-55 if composition == "orbit_companion" else 0)
-    off_cy = -140 if composition == "duet_versus" else (55 if composition == "orbit_companion" else 0)
+    off_cx = -175 if composition == "duet_versus" else (-85 if composition == "orbit_companion" else 0)
+    off_cy = -210 if composition == "duet_versus" else (115 if composition == "orbit_companion" else 0)
     # Keep wide gliding vehicles (F1 cars, bullet trains) inside safe stage margins so noses never clip!
     if action == "drive_glide" and composition == "solo":
         max_safe_dx = max(24, ((clip_x1 - clip_x0) - scaled.width) // 2 + 24)
@@ -945,28 +1204,23 @@ def _render_single_scene_frame(
     py = stage_cy + off_cy - (scaled.height // 2) + dy
     _paste_clipped_rgba(frame, scaled, px, py, clip_box)
 
-    # 2. Secondary foreground prop (`duet_versus` diagonal counterpart or `orbit_companion` corner prop!)
-    if secondary_img is not None and composition in ("duet_versus", "orbit_companion") and sec_enter > 0.01:
-        sec_scale = (0.58 if composition == "duet_versus" else 0.40) * (0.84 + 0.16 * sec_enter)
+    # 2. Cleanly separated secondary prop (bottom-right for duet_versus, top-right for orbit_companion)
+    if allow_secondary and secondary_img is not None and sec_enter > 0.01:
+        sec_scale = (0.56 if composition == "duet_versus" else 0.38) * (0.86 + 0.14 * sec_enter)
         sw = max(1, int(round(secondary_img.width * sec_scale)))
         sh = max(1, int(round(secondary_img.height * sec_scale)))
         sec_r = secondary_img.resize((sw, sh), Image.Resampling.BILINEAR)
-        s_rot = math.sin(local_t * 1.5 + 0.8) * 2.5
+        s_rot = math.sin(local_t * 1.5 + 0.8) * 2.2
         if abs(s_rot) > 0.15:
             sec_r = sec_r.rotate(-s_rot, resample=Image.Resampling.BICUBIC, expand=True)
-        sec_bob_y = int(round(math.sin(local_t * 2.1 + 1.4) * 14 + (1.0 - sec_enter) * 44))
+        sec_bob_y = int(round(math.sin(local_t * 2.1 + 1.4) * 10 + (1.0 - sec_enter) * 32))
         if composition == "duet_versus":
-            spx = stage_cx + 150 - sec_r.width // 2 - int(dx * 0.35)
-            spy = stage_cy + 165 - sec_r.height // 2 + sec_bob_y
+            spx = stage_cx + 175 - sec_r.width // 2 - int(dx * 0.2)
+            spy = stage_cy + 215 - sec_r.height // 2 + sec_bob_y
         else:
-            spx = sx1 - 44 - sec_r.width - int(dx * 0.3)
-            spy = sy0 + 54 + sec_bob_y
+            spx = sx1 - 44 - sec_r.width - int(dx * 0.2)
+            spy = sy0 + 48 + sec_bob_y
         _paste_clipped_rgba(frame, sec_r, spx, spy, clip_box, opacity=sec_enter)
-
-    if wipe_x_rel is not None and 0.03 < wipe_x_rel < 0.97:
-        bar_x = max(clip_x0, min(clip_x1, px + int(nw * wipe_x_rel)))
-        wdraw = ImageDraw.Draw(frame)
-        wdraw.rectangle((bar_x - 3, clip_y0, bar_x + 3, clip_y1), fill=accent_rgb)
 
     if scene.visual_type == "map" and scene.map_markers:
         mdraw = ImageDraw.Draw(frame)
@@ -1073,10 +1327,11 @@ def _blend_slide_transition(
 
 
 def _render_mp4_sync(reel: ReelProject, reel_dir: Path) -> Path:
-    theme = THEME_PRESETS.get(reel.theme, THEME_PRESETS["vox"])
+    theme = resolve_reel_theme(reel)
     accent_rgb = _hex_to_rgb(theme["accent"])
     border_rgb = _hex_to_rgb(theme["border"])
     bg_rgb = _hex_to_rgb(theme["bg"])
+    visual_format = reel.visual_format or "full_bleed"
 
     ready_scenes = [s for s in reel.scenes if s.svg_url and s.audio_url]
     if not ready_scenes:
@@ -1087,31 +1342,31 @@ def _render_mp4_sync(reel: ReelProject, reel_dir: Path) -> Path:
     if not master_wav.exists() or ready_scenes[-1].end_s <= 0:
         build_master_audio_sync(reel, reel_dir)
 
-    total_dur = max(1.0, ready_scenes[-1].end_s)
+    content_dur = max(1.0, ready_scenes[-1].end_s)
+    outro_dur = float(reel.outro_duration_s or 2.6) if reel.outro_enabled else 0.0
+    total_dur = content_dur + outro_dur
     total_frames = max(30, int(round(total_dur * FPS)))
 
-    # Pre-prepare per-scene raster layers + blurred previous-scene backdrop for atmospheric continuity!
+    outro_logo_img: Image.Image | None = None
+    if outro_dur > 0:
+        brand_logo_svg = None
+        if reel.brand_id and not reel.brand_logo_url:
+            try:
+                from app.fab16.storage import load_brand
+
+                br = load_brand(reel.brand_id)
+                if br:
+                    brand_logo_svg = br.tokens.logo_svg
+            except Exception:
+                pass
+        outro_logo_img = _load_logo_rgba(reel.brand_logo_url, brand_logo_svg, max_dim=220)
+
+    # Pre-prepare clean per-scene raster layers (no overlapping ghosted previous-scene images!)
     prepared = []
-    prev_blurred_bg: Image.Image | None = None
     for s_idx, scene in enumerate(ready_scenes):
-        backdrop, stage_box = _build_scene_backdrop(theme, scene, len(ready_scenes))
+        backdrop, stage_box = _build_scene_backdrop(theme, scene, len(ready_scenes), visual_format=visual_format)
         sx0, sy0, sx1, sy1 = stage_box
         stage_w, stage_h = sx1 - sx0 - 64, sy1 - sy0 - 64
-
-        # Composite softly blurred previous scene art right behind timelines/charts/drawings (keep maps crisp pure white!)
-        if prev_blurred_bg is not None and s_idx > 0 and scene.visual_type != "map":
-            bw, bh = prev_blurred_bg.size
-            bx = (sx0 + sx1 - bw) // 2
-            by = (sy0 + sy1 - bh) // 2
-            clip_x0, clip_y0 = sx0 + 14, sy0 + 14
-            clip_x1, clip_y1 = sx1 - 14, sy1 - 14
-            sx_a = max(0, clip_x0 - bx)
-            sy_a = max(0, clip_y0 - by)
-            sx_b = min(bw, clip_x1 - bx)
-            sy_b = min(bh, clip_y1 - by)
-            if sx_b > sx_a and sy_b > sy_a:
-                sub = prev_blurred_bg.crop((sx_a, sy_a, sx_b, sy_b))
-                backdrop.paste(sub, (bx + sx_a, by + sy_a), sub)
 
         svg_path = reel_dir / f"scene_{scene.index}.svg"
         svg_text = svg_path.read_text(encoding="utf-8")
@@ -1131,7 +1386,7 @@ def _render_mp4_sync(reel: ReelProject, reel_dir: Path) -> Path:
             final_img = _fit_image(Image.open(io.BytesIO(raw_png)).convert("RGBA"), stage_w, stage_h)
             stage_imgs = [final_img]
         else:
-            is_dark_theme = sum(_hex_to_rgb(theme["bg"])) < 300
+            is_dark_theme = _is_dark_rgb(_hex_to_rgb(theme["bg"]))
             invert_ink = is_dark_theme and scene.visual_type in ("chart", "diagram")
             themed_svg = _theme_verticalized_svg(svg_text, theme)
             final_raw, crop_box = _rasterize_svg_str(
@@ -1174,15 +1429,6 @@ def _render_mp4_sync(reel: ReelProject, reel_dir: Path) -> Path:
 
         prepared.append((scene, backdrop, stage_box, stage_imgs, photo_img, secondary_img))
 
-        # Build atmospheric blurred ghost of this scene for the NEXT scene's background!
-        ghost = final_img.resize(
-            (int(final_img.width * 1.15), int(final_img.height * 1.15)),
-            Image.Resampling.BILINEAR,
-        ).filter(ImageFilter.GaussianBlur(radius=22))
-        g_arr = np.array(ghost)
-        g_arr[:, :, 3] = (g_arr[:, :, 3].astype(np.float32) * 0.22).astype(np.uint8)
-        prev_blurred_bg = Image.fromarray(g_arr, mode="RGBA")
-
     # Mix real background MP3 music underneath master voice if music_enabled!
     export_audio_wav = master_wav
     music_file = None
@@ -1201,9 +1447,10 @@ def _render_mp4_sync(reel: ReelProject, reel_dir: Path) -> Path:
                 "-i", str(master_wav),
                 "-stream_loop", "-1", "-i", str(music_file),
                 "-filter_complex", (
+                    f"[0:a]apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f}[voicepad];"
                     f"[1:a]aresample=48000,aformat=channel_layouts=mono,atrim=0:{total_dur:.3f},"
                     f"afade=t=in:st=0:d=0.9,afade=t=out:st={fade_out_st:.3f}:d=1.4,volume=-18.5dB[bgm];"
-                    "[0:a][bgm]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=false[outa]"
+                    "[voicepad][bgm]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=false[outa]"
                 ),
                 "-map", "[outa]", "-ar", "48000", "-ac", "1", str(mixed_wav),
             ],
@@ -1211,6 +1458,19 @@ def _render_mp4_sync(reel: ReelProject, reel_dir: Path) -> Path:
             capture_output=True,
         )
         export_audio_wav = mixed_wav
+    elif outro_dur > 0:
+        padded_wav = reel_dir / "reel_audio_padded.wav"
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-i", str(master_wav),
+                "-af", f"apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f}",
+                "-ar", "48000", "-ac", "1", str(padded_wav),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        export_audio_wav = padded_wav
 
     out_mp4 = reel_dir / "reel.mp4"
     ffmpeg_cmd = [
@@ -1234,38 +1494,53 @@ def _render_mp4_sync(reel: ReelProject, reel_dir: Path) -> Path:
         for gf in range(total_frames):
             t = gf / float(FPS)
 
-            # Determine active scene index on continuous timeline
-            cur_idx = 0
-            for idx, (sc, *_rest) in enumerate(prepared):
-                if t >= sc.start_s - half_trans:
-                    cur_idx = idx
-            # Wait — check if we are inside a crossfade window between cur_idx-1 and cur_idx
-            sc_cur, bd_cur, sb_cur, si_cur, pi_cur, sec_cur = prepared[cur_idx]
-            cur_dur = max(0.5, sc_cur.end_s - sc_cur.start_s)
-
-            if cur_idx > 0 and abs(t - sc_cur.start_s) <= half_trans:
-                # Overlapping 0.40s smooth slide + crossfade dissolve!
-                sc_prev, bd_prev, sb_prev, si_prev, pi_prev, sec_prev = prepared[cur_idx - 1]
-                prev_dur = max(0.5, sc_prev.end_s - sc_prev.start_s)
-                alpha = (t - (sc_cur.start_s - half_trans)) / (2.0 * half_trans)
-                f_out = _render_single_scene_frame(
-                    sc_prev, t - sc_prev.start_s, prev_dur, bd_prev, sb_prev, si_prev, pi_prev, sec_prev, theme, font_stat
-                )
-                f_in = _render_single_scene_frame(
-                    sc_cur, max(0.0, t - sc_cur.start_s), cur_dur, bd_cur, sb_cur, si_cur, pi_cur, sec_cur, theme, font_stat
-                )
-                frame = _blend_slide_transition(
-                    f_out,
-                    f_in,
-                    alpha,
-                    bg_rgb,
-                    accent_rgb,
-                    kind=sc_prev.transition_to_next or "morph_lift",
-                )
+            if outro_dur > 0 and t >= content_dur - half_trans:
+                outro_local_t = max(0.0, t - content_dur)
+                f_outro = _render_brand_outro_frame(reel, theme, outro_local_t, outro_dur, outro_logo_img)
+                if t < content_dur + half_trans:
+                    sc_last, bd_last, sb_last, si_last, pi_last, sec_last = prepared[-1]
+                    last_dur = max(0.5, sc_last.end_s - sc_last.start_s)
+                    alpha = (t - (content_dur - half_trans)) / (2.0 * half_trans)
+                    f_last = _render_single_scene_frame(
+                        sc_last, min(last_dur, t - sc_last.start_s), last_dur, bd_last, sb_last, si_last, pi_last, sec_last, theme, font_stat
+                    )
+                    frame = _blend_slide_transition(
+                        f_last, f_outro, alpha, bg_rgb, accent_rgb, kind="morph_lift"
+                    )
+                else:
+                    frame = f_outro
             else:
-                frame = _render_single_scene_frame(
-                    sc_cur, max(0.0, t - sc_cur.start_s), cur_dur, bd_cur, sb_cur, si_cur, pi_cur, sec_cur, theme, font_stat
-                )
+                # Determine active scene index on continuous timeline
+                cur_idx = 0
+                for idx, (sc, *_rest) in enumerate(prepared):
+                    if t >= sc.start_s - half_trans:
+                        cur_idx = idx
+                sc_cur, bd_cur, sb_cur, si_cur, pi_cur, sec_cur = prepared[cur_idx]
+                cur_dur = max(0.5, sc_cur.end_s - sc_cur.start_s)
+
+                if cur_idx > 0 and abs(t - sc_cur.start_s) <= half_trans:
+                    # Overlapping 0.40s smooth slide + crossfade dissolve!
+                    sc_prev, bd_prev, sb_prev, si_prev, pi_prev, sec_prev = prepared[cur_idx - 1]
+                    prev_dur = max(0.5, sc_prev.end_s - sc_prev.start_s)
+                    alpha = (t - (sc_cur.start_s - half_trans)) / (2.0 * half_trans)
+                    f_out = _render_single_scene_frame(
+                        sc_prev, t - sc_prev.start_s, prev_dur, bd_prev, sb_prev, si_prev, pi_prev, sec_prev, theme, font_stat
+                    )
+                    f_in = _render_single_scene_frame(
+                        sc_cur, max(0.0, t - sc_cur.start_s), cur_dur, bd_cur, sb_cur, si_cur, pi_cur, sec_cur, theme, font_stat
+                    )
+                    frame = _blend_slide_transition(
+                        f_out,
+                        f_in,
+                        alpha,
+                        bg_rgb,
+                        accent_rgb,
+                        kind=sc_prev.transition_to_next or "morph_lift",
+                    )
+                else:
+                    frame = _render_single_scene_frame(
+                        sc_cur, max(0.0, t - sc_cur.start_s), cur_dur, bd_cur, sb_cur, si_cur, pi_cur, sec_cur, theme, font_stat
+                    )
 
             assert proc.stdin is not None
             proc.stdin.write(frame.tobytes())

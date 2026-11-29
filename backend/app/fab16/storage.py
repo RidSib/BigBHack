@@ -2,18 +2,65 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from app.config import BACKEND_DIR
 from app.fab16.models import BrandBrain
 
 BRANDS_DIR = BACKEND_DIR / "data" / "brands"
 BRANDS_DIR.mkdir(parents=True, exist_ok=True)
+DELETED_DEMOS_FILE = BRANDS_DIR / ".deleted_demos.json"
 
 _BRANDS_CACHE: dict[str, BrandBrain] = {}
 _BRAND_LOCKS: dict[str, asyncio.Lock] = {}
 _SUBSCRIBERS: dict[str, list[asyncio.Queue[str]]] = {}
+_FIRESTORE_CLIENT: Any = None
+_GCS_BUCKET: Any = None
+
+
+def _firestore_enabled() -> bool:
+    return os.environ.get("GCP_FIRESTORE_ENABLED", "").strip().lower() in ("1", "true", "yes")
+
+
+def get_firestore_client() -> Any:
+    """Lazy-init Google Cloud Firestore client when GCP_FIRESTORE_ENABLED=1."""
+    global _FIRESTORE_CLIENT
+    if not _firestore_enabled():
+        return None
+    if _FIRESTORE_CLIENT is not None:
+        return _FIRESTORE_CLIENT
+    try:
+        from google.cloud import firestore
+
+        project = os.environ.get("GCP_PROJECT_ID") or None
+        database = os.environ.get("GCP_FIRESTORE_DATABASE") or "(default)"
+        _FIRESTORE_CLIENT = firestore.Client(project=project, database=database)
+        return _FIRESTORE_CLIENT
+    except Exception:
+        return None
+
+
+def get_gcs_bucket() -> Any:
+    """Lazy-init Google Cloud Storage bucket when GCP_STORAGE_BUCKET is set."""
+    global _GCS_BUCKET
+    bucket_name = os.environ.get("GCP_STORAGE_BUCKET", "").strip()
+    if not bucket_name:
+        return None
+    if _GCS_BUCKET is not None:
+        return _GCS_BUCKET
+    try:
+        from google.cloud import storage
+
+        project = os.environ.get("GCP_PROJECT_ID") or None
+        client = storage.Client(project=project)
+        _GCS_BUCKET = client.bucket(bucket_name)
+        return _GCS_BUCKET
+    except Exception:
+        return None
 
 
 def now_iso() -> str:
@@ -172,6 +219,31 @@ def _write_compiled_files(brand: BrandBrain, bdir: Path) -> None:
     (bdir / "SKILL.md").write_text(compile_skill_md(brand), encoding="utf-8")
 
 
+def _sync_brand_to_gcp(brand: BrandBrain) -> None:
+    """Persist BrandBrain JSON to Firestore and compiled SKILL.md/tokens.json to GCS when enabled."""
+    db = get_firestore_client()
+    if db is not None:
+        try:
+            db.collection("fab16_brands").document(brand.id).set(brand.model_dump())
+        except Exception:
+            pass
+    bucket = get_gcs_bucket()
+    if bucket is not None:
+        try:
+            prefix = f"brands/{brand.id}"
+            bucket.blob(f"{prefix}/SKILL.md").upload_from_string(
+                compile_skill_md(brand), content_type="text/markdown"
+            )
+            bucket.blob(f"{prefix}/tokens.json").upload_from_string(
+                brand.tokens.model_dump_json(indent=2), content_type="application/json"
+            )
+            bucket.blob(f"{prefix}/wiki/index.md").upload_from_string(
+                compile_wiki_index_md(brand), content_type="text/markdown"
+            )
+        except Exception:
+            pass
+
+
 def save_brand(brand: BrandBrain) -> None:
     brand.updated_at = now_iso()
     _BRANDS_CACHE[brand.id] = brand
@@ -181,6 +253,7 @@ def save_brand(brand: BrandBrain) -> None:
         _write_compiled_files(brand, bdir)
     except Exception:
         pass
+    _sync_brand_to_gcp(brand)
     broadcast_brand(brand)
 
 
@@ -210,6 +283,16 @@ def unsubscribe_brand(brand_id: str, q: asyncio.Queue[str]) -> None:
 def load_brand(brand_id: str) -> BrandBrain | None:
     if brand_id in _BRANDS_CACHE:
         return _BRANDS_CACHE[brand_id]
+    db = get_firestore_client()
+    if db is not None:
+        try:
+            doc = db.collection("fab16_brands").document(brand_id).get()
+            if doc.exists:
+                brand = BrandBrain.model_validate(doc.to_dict())
+                _BRANDS_CACHE[brand.id] = brand
+                return brand
+        except Exception:
+            pass
     path = BRANDS_DIR / Path(brand_id).name / "brand.json"
     if not path.exists():
         return None
@@ -222,13 +305,72 @@ def load_brand(brand_id: str) -> BrandBrain | None:
 
 
 def list_brands(limit: int = 30) -> list[BrandBrain]:
-    brands: list[BrandBrain] = []
+    by_id: dict[str, BrandBrain] = {}
+    db = get_firestore_client()
+    if db is not None:
+        try:
+            for doc in db.collection("fab16_brands").stream():
+                try:
+                    b = BrandBrain.model_validate(doc.to_dict())
+                    _BRANDS_CACHE[b.id] = b
+                    by_id[b.id] = b
+                except Exception:
+                    continue
+        except Exception:
+            pass
     if BRANDS_DIR.exists():
         for p in BRANDS_DIR.glob("*/brand.json"):
             bid = p.parent.name
-            b = load_brand(bid)
-            if b is not None:
-                brands.append(b)
-    # Non-demo (user-created) first by updated_at desc, then demo brands
+            if bid not in by_id:
+                b = load_brand(bid)
+                if b is not None:
+                    by_id[b.id] = b
+    brands = list(by_id.values())
     brands.sort(key=lambda b: (not b.is_demo, b.updated_at), reverse=True)
     return brands[:limit]
+
+
+def get_deleted_demo_ids() -> set[str]:
+    if not DELETED_DEMOS_FILE.exists():
+        return set()
+    try:
+        raw = json.loads(DELETED_DEMOS_FILE.read_text(encoding="utf-8"))
+        return set(raw) if isinstance(raw, list) else set()
+    except Exception:
+        return set()
+
+
+def _record_deleted_demo_id(brand_id: str) -> None:
+    deleted = get_deleted_demo_ids()
+    deleted.add(brand_id)
+    try:
+        DELETED_DEMOS_FILE.write_text(json.dumps(sorted(deleted), indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def delete_brand_storage(brand_id: str) -> bool:
+    """Permanently delete a brand workspace from disk and memory cache."""
+    safe = Path(brand_id).name
+    target = (BRANDS_DIR / safe).resolve()
+    if not str(target).startswith(str(BRANDS_DIR.resolve())):
+        return False
+
+    existed = target.exists() or (safe in _BRANDS_CACHE)
+    cached = _BRANDS_CACHE.pop(safe, None)
+    _BRAND_LOCKS.pop(safe, None)
+    _SUBSCRIBERS.pop(safe, None)
+
+    is_demo = bool(cached.is_demo) if cached else safe in {"kestrel-lab", "solis-roast", "meridian-grid"}
+    if target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+    db = get_firestore_client()
+    if db is not None:
+        try:
+            db.collection("fab16_brands").document(safe).delete()
+            existed = True
+        except Exception:
+            pass
+    if existed and is_demo:
+        _record_deleted_demo_id(safe)
+    return existed

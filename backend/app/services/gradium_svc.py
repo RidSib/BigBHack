@@ -30,6 +30,18 @@ DEFAULT_VOICES = [
         "description": "Smooth low-pitched documentary authority with quiet magnetism",
     },
     {
+        "uid": "dME3IWyZBvmh1n1q",
+        "name": "Toby · Sparky British",
+        "language": "en",
+        "description": "Sparky, attentive British storyteller who gets to the point with a smile",
+    },
+    {
+        "uid": "vjFyp2BcCyTlUmYb",
+        "name": "Everly · Warm Lift",
+        "language": "en",
+        "description": "Rounded, expressive voice with gentle melodic lift at phrase endings",
+    },
+    {
         "uid": "m7fJRmVaJjG2TL1c",
         "name": "Thomas · British Wit",
         "language": "en",
@@ -163,14 +175,17 @@ def _fix_streaming_wav_and_duration(wav_bytes: bytes) -> tuple[bytes, float]:
 
 
 def _master_vocal_wav_sync(wav_bytes: bytes) -> bytes:
-    """Warm, studio-grade podcast/broadcast vocal mastering (preserves exact timing)."""
+    """Warm, dynamics-preserving vocal mastering (keeps natural human inflection & breath alive!)."""
     try:
+        # Gentle warmth (185Hz), subtle silky air (6.8kHz), and light 1.8:1 leveling so soft pauses
+        # and stressed emphasis peaks stay expressive rather than getting squashed flat & metallic!
         af = (
-            "highpass=f=75,"
-            "equalizer=f=145:t=q:w=1.2:g=2.4,"
-            "equalizer=f=3000:t=q:w=1.4:g=2.2,"
-            "acompressor=threshold=-18dB:ratio=2.8:attack=8:release=85:makeup=3.0,"
-            "alimiter=limit=0.92:level=false"
+            "highpass=f=70,"
+            "equalizer=f=185:t=q:w=1.1:g=2.0,"
+            "equalizer=f=2800:t=q:w=1.8:g=-0.6,"
+            "equalizer=f=6800:t=q:w=1.2:g=1.4,"
+            "acompressor=threshold=-15dB:ratio=1.85:attack=14:release=120:makeup=2.2,"
+            "alimiter=limit=0.93:level=false"
         )
         proc = subprocess.run(
             [
@@ -258,17 +273,18 @@ async def synthesize_scene(
     mood_cfg = MOOD_PRESETS.get(mood, MOOD_PRESETS["curious"])
     vid = (voice_id or mood_cfg["default_voice_id"]).strip()
 
-    # Balanced musicality: slightly looser cfg_coef (~1.72-1.85) + elevated temp (~0.88-1.02)
-    # gives genuine vocal inflection & human character without going over-the-top.
+    # Soulful human musicality: lower cfg_coef (~1.48-1.60) + higher sampling temp (~0.94-1.08)
+    # + unhurried natural breath spacing unlocks pitch contour, warmth, and real inflection
+    # instead of stiff, flat, rushed robotic reading!
     effective_padding = max(
-        -2.2,
-        min(1.6, (voice_pace * 0.65) + (mood_cfg["pace_bias"] * 0.55) + speed_offset),
+        -1.35,
+        min(1.6, (voice_pace * 0.55) + (mood_cfg["pace_bias"] * 0.45) + speed_offset + 0.15),
     )
     effective_temp = max(
-        0.65,
-        min(1.12, (voice_energy * 0.6 + mood_cfg["base_temp"] * 0.4) + energy_offset),
+        0.78,
+        min(1.14, (voice_energy * 0.52 + mood_cfg["base_temp"] * 0.48) + energy_offset + 0.04),
     )
-    effective_cfg = float(mood_cfg.get("cfg_coef", 1.80))
+    effective_cfg = max(1.38, min(1.75, float(mood_cfg.get("cfg_coef", 1.54))))
 
     json_cfg: dict = {
         "padding_bonus": round(effective_padding, 2),
@@ -312,6 +328,216 @@ async def synthesize_scene(
 
     assert last_err is not None
     raise last_err
+
+
+def _slice_wav_bytes_sync(wav_bytes: bytes, start_s: float, end_s: float) -> bytes:
+    """Losslessly slice a 48kHz mono 16-bit PCM WAV between exact timestamps."""
+    fmt_idx = wav_bytes.find(b"fmt ")
+    data_idx = wav_bytes.find(b"data")
+    if fmt_idx < 0 or data_idx < 0 or len(wav_bytes) < data_idx + 8:
+        return wav_bytes
+    _af, channels, sample_rate, byte_rate, block_align, bits_per_sample = struct.unpack_from(
+        "<HHIIHH", wav_bytes, fmt_idx + 8
+    )
+    pcm = wav_bytes[data_idx + 8 :]
+    if byte_rate <= 0 or block_align <= 0:
+        return wav_bytes
+    b0 = max(0, int(round(start_s * byte_rate)) // block_align * block_align)
+    b1 = min(len(pcm), int(round(end_s * byte_rate)) // block_align * block_align)
+    if b1 <= b0 + block_align * 100:
+        b1 = min(len(pcm), b0 + byte_rate)
+    chunk = pcm[b0:b1]
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + len(chunk),
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bits_per_sample,
+        b"data",
+        len(chunk),
+    )
+    return header + chunk
+
+
+async def synthesize_reel_continuous(
+    scene_texts: list[str],
+    voice_id: str | None = None,
+    language: str = "en",
+    mood: str = "curious",
+    speed_offset: float = 0.0,
+    energy_offset: float = 0.0,
+) -> list[tuple[bytes, float, list[WordTiming]]]:
+    """
+    Synthesize ALL scenes in ONE continuous human storytelling take via Gradium TTS,
+    so pitch, breath, and conversational arc carry naturally across beats instead of
+    resetting cold on every scene! Then slice into exact per-scene WAVs + word timings.
+    """
+    if len(scene_texts) <= 1:
+        single = await synthesize_scene(
+            text=scene_texts[0] if scene_texts else "",
+            voice_id=voice_id,
+            language=language,
+            mood=mood,
+            speed_offset=speed_offset,
+            energy_offset=energy_offset,
+        )
+        return [single]
+
+    mood_cfg = MOOD_PRESETS.get(mood, MOOD_PRESETS["curious"])
+    vid = (voice_id or mood_cfg["default_voice_id"]).strip()
+
+    effective_padding = max(
+        -1.2,
+        min(1.5, mood_cfg["pace_bias"] * 0.55 + speed_offset + 0.12),
+    )
+    effective_temp = max(
+        0.84,
+        min(1.12, mood_cfg["base_temp"] + energy_offset + 0.03),
+    )
+    effective_cfg = max(1.38, min(1.72, float(mood_cfg.get("cfg_coef", 1.52))))
+
+    json_cfg: dict = {
+        "padding_bonus": round(effective_padding, 2),
+        "temp": round(effective_temp, 2),
+        "cfg_coef": round(effective_cfg, 2),
+    }
+    if language in ("en", "de", "fr", "es", "pt"):
+        json_cfg["rewrite_rules"] = language
+
+    cleaned_beats = [t.strip() for t in scene_texts]
+    full_text = " ".join(cleaned_beats)
+
+    raw_data: bytes | None = None
+    raw_segments: list | None = None
+    last_err: Exception | None = None
+    for attempt in range(3):
+        async with _TTS_SEMAPHORE:
+            try:
+                client = gradium.GradiumClient(api_key=settings.gradium_api_key)
+                setup: dict = {
+                    "voice_id": vid,
+                    "output_format": "wav",
+                    "json_config": json_cfg,
+                }
+                try:
+                    result = await client.tts(setup=setup, text=full_text)
+                except Exception as inner_exc:
+                    if "Concurrency" in str(inner_exc) or "1008" in str(inner_exc):
+                        raise
+                    fallback_cfg = {k: v for k, v in json_cfg.items() if k != "rewrite_rules"}
+                    result = await client.tts(
+                        setup={"voice_id": vid, "output_format": "wav", "json_config": fallback_cfg},
+                        text=full_text,
+                    )
+                raw_data = result.raw_data
+                raw_segments = result.text_with_timestamps
+                break
+            except Exception as exc:
+                last_err = exc
+                if attempt < 2:
+                    await asyncio.sleep(1.2 * (attempt + 1))
+                else:
+                    raise
+
+    if raw_data is None:
+        assert last_err is not None
+        raise last_err
+
+    fixed_wav, total_dur = _fix_streaming_wav_and_duration(raw_data)
+    mastered_wav = await asyncio.to_thread(_master_vocal_wav_sync, fixed_wav)
+    all_words = _compute_word_timings(full_text, total_dur, raw_segments)
+
+    # Align exact scene boundaries across the continuous word stream
+    beat_word_counts = [max(1, len(b.split())) for b in cleaned_beats]
+    total_expected_words = sum(beat_word_counts)
+
+    # If Gradium expanded numbers/abbreviations slightly, map proportionally by word ratio
+    out: list[tuple[bytes, float, list[WordTiming]]] = []
+    word_cursor = 0
+    prev_cut = 0.0
+    for idx, (beat_text, exp_cnt) in enumerate(zip(cleaned_beats, beat_word_counts)):
+        is_last = idx == len(cleaned_beats) - 1
+        if all_words and len(all_words) >= len(cleaned_beats):
+            if is_last:
+                beat_words = all_words[word_cursor:]
+            else:
+                scaled_cnt = max(1, int(round(exp_cnt * (len(all_words) / max(total_expected_words, 1)))))
+                end_idx = min(len(all_words) - (len(cleaned_beats) - 1 - idx), word_cursor + scaled_cnt)
+                beat_words = all_words[word_cursor:end_idx]
+                word_cursor = end_idx
+
+            if beat_words:
+                seg_start = prev_cut
+                if is_last:
+                    seg_end = total_dur
+                else:
+                    next_start = all_words[word_cursor].start_s if word_cursor < len(all_words) else total_dur
+                    seg_end = min(total_dur, (beat_words[-1].end_s + next_start) * 0.5)
+                    seg_end = max(seg_start + 0.6, seg_end)
+                prev_cut = seg_end
+                slice_wav = _slice_wav_bytes_sync(mastered_wav, seg_start, seg_end)
+                slice_dur = round(max(0.5, seg_end - seg_start), 3)
+                local_timings = [
+                    WordTiming(
+                        word=w.word,
+                        start_s=round(max(0.0, w.start_s - seg_start), 3),
+                        end_s=round(min(slice_dur, max(0.05, w.end_s - seg_start)), 3),
+                    )
+                    for w in beat_words
+                ]
+                out.append((slice_wav, slice_dur, local_timings))
+                continue
+
+        # Safe proportional fallback if timestamps were unavailable
+        frac = exp_cnt / max(total_expected_words, 1)
+        seg_start = prev_cut
+        seg_end = total_dur if is_last else min(total_dur, prev_cut + total_dur * frac)
+        prev_cut = seg_end
+        slice_wav = _slice_wav_bytes_sync(mastered_wav, seg_start, seg_end)
+        slice_dur = round(max(0.5, seg_end - seg_start), 3)
+        out.append((slice_wav, slice_dur, _compute_word_timings(beat_text, slice_dur, None)))
+
+    return out
+
+
+_VOICE_PREVIEW_CACHE: dict[tuple[str, str, str], dict] = {}
+
+
+async def preview_voice(
+    voice_id: str,
+    text: str,
+    mood: str = "curious",
+    language: str = "en",
+) -> dict:
+    """Synthesize a crisp short audition sample for any Gradium voice (cached in memory)."""
+    clean_text = (text or "Stop scrolling. Here is the part almost nobody notices.").strip()[:300]
+    cache_key = (voice_id.strip(), clean_text[:90], mood)
+    if cache_key in _VOICE_PREVIEW_CACHE:
+        return _VOICE_PREVIEW_CACHE[cache_key]
+
+    wav_bytes, dur_s, _ = await synthesize_scene(
+        text=clean_text,
+        voice_id=voice_id.strip(),
+        language=language,
+        mood=mood,
+    )
+    b64_wav = base64.b64encode(wav_bytes).decode("ascii")
+    result = {
+        "voice_id": voice_id.strip(),
+        "duration_s": round(dur_s, 2),
+        "audio_data_url": f"data:audio/wav;base64,{b64_wav}",
+    }
+    if len(_VOICE_PREVIEW_CACHE) > 64:
+        _VOICE_PREVIEW_CACHE.clear()
+    _VOICE_PREVIEW_CACHE[cache_key] = result
+    return result
 
 
 async def design_custom_voice(

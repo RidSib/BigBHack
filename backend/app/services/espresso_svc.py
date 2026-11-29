@@ -252,25 +252,30 @@ def _verticalize_bar_chart_svg(svg: str) -> str:
         else:
             lbl, val_txt = raw_t, ""
 
-        # Measure numeric bar magnitude (prefer explicit number in val_txt, fallback to rect max dimension)
-        num_m = re.search(r"([0-9][0-9,\.]*)", val_txt)
+        # Measure exact numeric bar magnitude (NEVER overwrite explicit 0 / 0% with SVG pixel dimensions!)
+        num_m = re.search(r"(-?[0-9][0-9,\.]*)", val_txt)
         mag = 0.0
+        has_explicit_num = False
         if num_m:
             try:
-                mag = float(num_m.group(1).replace(",", ""))
+                mag = max(0.0, float(num_m.group(1).replace(",", "")))
+                has_explicit_num = True
             except Exception:
                 mag = 0.0
-        if mag <= 0.0:
+        if not has_explicit_num:
             rm = re.search(r'<rect\b[^>]*width="([^"]+)"[^>]*height="([^"]+)"', inner)
             if rm:
-                mag = max(float(rm.group(1)), float(rm.group(2)))
-        if lbl and (val_txt or mag > 0):
-            bars.append((lbl, val_txt or f"{mag:g}", max(mag, 0.001)))
+                mag = max(0.0, max(float(rm.group(1)), float(rm.group(2))))
+        if lbl and (val_txt or has_explicit_num or mag > 0):
+            bars.append((lbl, val_txt or f"{mag:g}", mag))
 
     if len(bars) < 2 or len(bars) > 6:
         return svg
 
-    max_val = max(b[2] for b in bars) or 1.0
+    raw_max = max(b[2] for b in bars) or 1.0
+    # If all values are percentages <= 100%, anchor full track at 100% so 50% sits cleanly at exact midpoint!
+    all_pct = all("%" in b[1] for b in bars)
+    max_val = 100.0 if (all_pct and raw_max <= 100.0) else raw_max
     W = 560
     n = len(bars)
     header_h = 114 if subtitle else 88
@@ -307,9 +312,9 @@ def _verticalize_bar_chart_svg(svg: str) -> str:
     for idx, (lbl, val_txt, mag) in enumerate(bars):
         cid = idx + 2
         y0 = header_h + idx * (row_h + gap)
-        ratio = max(0.08, min(1.0, mag / max_val))
-        fill_w = max(36.0, track_w * ratio)
-        is_top = mag >= max_val * 0.999
+        ratio = 0.0 if mag <= 0.0 else min(1.0, mag / max_val)
+        fill_w = 0.0 if ratio <= 0.0 else max(14.0, track_w * ratio)
+        is_top = mag > 0.0 and mag >= raw_max * 0.999
 
         parts.append(f'<g id="component-{cid}" data-component-id="{cid}">')
         # Label on left + Value badge on right
@@ -329,10 +334,11 @@ def _verticalize_bar_chart_svg(svg: str) -> str:
         parts.append(
             f'<rect x="{pad_x}" y="{by0}" width="{track_w}" height="{bar_h}" rx="14" fill="#141413" fill-opacity="0.09" stroke="#141413" stroke-width="2.2" stroke-opacity="0.28"/>'
         )
-        # Vibrant filled progress bar (accent-recolored per theme!)
-        parts.append(
-            f'<rect x="{pad_x}" y="{by0}" width="{fill_w:.1f}" height="{bar_h}" rx="14" fill="#F5C518" fill-opacity="{"1.0" if is_top else "0.78"}" stroke="#141413" stroke-width="2.5" data-badge-bg="1"/>'
-        )
+        # Accurate proportional progress bar (ZERO fill when value == 0!)
+        if fill_w > 0.0:
+            parts.append(
+                f'<rect x="{pad_x}" y="{by0}" width="{fill_w:.1f}" height="{bar_h}" rx="14" fill="#F5C518" fill-opacity="{"1.0" if is_top else "0.82"}" stroke="#141413" stroke-width="2.5" data-badge-bg="1"/>'
+            )
         parts.append("</g>")
 
     parts.append("</svg>")

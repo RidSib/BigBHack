@@ -6,6 +6,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from app.config import DATA_DIR
 from app.services.clickhouse_svc import (
@@ -23,9 +24,12 @@ from app.models import (
     ReelProject,
     ReelReview,
     RegenerateSceneRequest,
+    ReviewIssue,
     RevoiceReelRequest,
     Scene,
     THEME_PRESETS,
+    UpdateReelFormatRequest,
+    UpdateReelOutroRequest,
 )
 from app.services.espresso_svc import generate_vector_asset
 from app.services.gemini_svc import (
@@ -34,7 +38,7 @@ from app.services.gemini_svc import (
     rewrite_espresso_prompt,
     rewrite_narration_for_mood,
 )
-from app.services.gradium_svc import list_voices, synthesize_scene
+from app.services.gradium_svc import list_voices, synthesize_reel_continuous, synthesize_scene
 from app.services.music_svc import music_path_for, pick_appropriate_track
 from app.services.renderer_svc import (
     build_master_audio,
@@ -188,6 +192,21 @@ def _calibrate_scene_motion(scene: Scene, mood: str) -> None:
         scene.composition = "solo"
         scene.secondary_espresso_prompt = None
 
+    # Never overlap blurry foreground_backdrop images or near-identical duplicate objects!
+    if scene.composition == "foreground_backdrop":
+        scene.composition = "orbit_companion" if scene.secondary_espresso_prompt else "solo"
+    if scene.composition != "solo" and scene.secondary_espresso_prompt:
+        stop = {
+            "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "and", "or",
+            "small", "large", "big", "modern", "vintage", "sleek", "classic", "clean", "isolated",
+            "red", "blue", "yellow", "green", "white", "black", "gold", "golden", "silver",
+        }
+        w1 = {w for w in re.findall(r"[a-z0-9]{3,}", (scene.espresso_prompt or "").lower()) if w not in stop}
+        w2 = {w for w in re.findall(r"[a-z0-9]{3,}", (scene.secondary_espresso_prompt or "").lower()) if w not in stop}
+        if not w2 or (w1 & w2):
+            scene.composition = "solo"
+            scene.secondary_espresso_prompt = None
+
     # If Gemini left a vehicle/clock/rocket/spacecraft on generic breathe, upgrade it intelligently!
     low = f"{scene.espresso_prompt} {scene.headline}".lower()
     if scene.motion_action == "gentle_breathe":
@@ -221,7 +240,11 @@ def _calibrate_scene_motion(scene: Scene, mood: str) -> None:
         scene.motion_intensity = "subtle"
 
 
-async def _generate_single_scene_assets(reel: ReelProject, scene: Scene) -> None:
+async def _generate_single_scene_assets(
+    reel: ReelProject,
+    scene: Scene,
+    skip_voice: bool = False,
+) -> None:
     rdir = reel_dir_for(reel.id)
     scene.asset_status = "generating"
     scene.asset_error = None
@@ -279,7 +302,9 @@ async def _generate_single_scene_assets(reel: ReelProject, scene: Scene) -> None
         # Pre-rasterize heavy maps (>120KB or visual_type=="map") to crisp HiDPI PNG for ZERO flicker!
         if scene.visual_type == "map" or len(svg) > 120_000:
             png_file = rdir / f"scene_{scene.index}_raster.png"
-            markers = await asyncio.to_thread(rasterize_map_png_sync, svg, png_file, 1400)
+            markers = await asyncio.to_thread(
+                rasterize_map_png_sync, svg, png_file, 1400, scene.visual_type != "map"
+            )
             scene.raster_url = f"/media/{reel.id}/scene_{scene.index}_raster.png?t={nonce}"
             scene.map_markers = markers
         else:
@@ -357,7 +382,10 @@ async def _generate_single_scene_assets(reel: ReelProject, scene: Scene) -> None
         scene.word_timings = timings
 
     try:
-        await asyncio.gather(_do_vector(), _do_voice())
+        if skip_voice:
+            await _do_vector()
+        else:
+            await asyncio.gather(_do_vector(), _do_voice())
         scene.asset_status = "ready"
     except Exception as exc:
         scene.asset_status = "error"
@@ -456,6 +484,8 @@ async def run_reel_pipeline(reel: ReelProject) -> None:
             num_scenes=reel.num_scenes,
             language=reel.language,
             performance_hints=perf_hints,
+            visual_format=reel.requested_visual_format,
+            brand_palette=reel.brand_palette,
         )
         fire_and_forget(
             record_span(
@@ -463,7 +493,7 @@ async def run_reel_pipeline(reel: ReelProject) -> None:
                 duration_ms=int((time.perf_counter() - t_sb) * 1000),
                 ok=True,
                 reel_id=reel.id,
-                detail=f"{sb.suggested_mode}/{sb.suggested_theme}/{sb.suggested_mood}",
+                detail=f"{sb.suggested_mode}/{sb.suggested_theme}/{sb.suggested_mood}/{sb.suggested_visual_format}",
             )
         )
         reel.title = sb.title
@@ -471,11 +501,13 @@ async def run_reel_pipeline(reel: ReelProject) -> None:
         reel.social_caption = sb.social_caption
         reel.hashtags = [h.lstrip("#") for h in sb.hashtags]
 
-        # Resolve Auto Format, Auto Visual Style, Auto Tone & Auto Narrator Voice!
+        # Resolve Auto Format, Auto Visual Style, Auto Layout Format, Auto Tone & Auto Narrator Voice!
         if reel.requested_mode == "auto":
             reel.mode = sb.suggested_mode
         if reel.requested_theme == "auto" and sb.suggested_theme in THEME_PRESETS:
             reel.theme = sb.suggested_theme
+        if reel.requested_visual_format == "auto" and getattr(sb, "suggested_visual_format", None):
+            reel.visual_format = sb.suggested_visual_format
         if reel.requested_mood == "auto" and sb.suggested_mood in MOOD_PRESETS:
             reel.mood = sb.suggested_mood
             reel.voice_preset = sb.suggested_mood
@@ -523,8 +555,8 @@ async def run_reel_pipeline(reel: ReelProject) -> None:
                 visual_type=s.visual_type,
                 espresso_prompt=s.espresso_prompt,
                 espresso_labels=False,  # Keep 9:16 vertical illustrations crisp & uncluttered!
-                espresso_photo=s.espresso_photo,
-                animation=s.animation,
+                espresso_photo=False,  # Avoid overlapping SVG-to-photo scan-wipe artifacts
+                animation="draw_reveal" if s.animation == "photo_morph" else s.animation,
                 motion_action=s.motion_action,
                 motion_intensity=s.motion_intensity,
                 effect_overlay=s.effect_overlay,
@@ -558,6 +590,13 @@ async def run_reel_pipeline(reel: ReelProject) -> None:
             if not reel.generate_thumbnail:
                 return
             t_th = time.perf_counter()
+            brand_ctx = None
+            if reel.brand_name or reel.brand_palette:
+                pal = reel.brand_palette or {}
+                brand_ctx = (
+                    f"Brand: {reel.brand_name or ''}. "
+                    f"Exact Brand Palette (MUST match!): Background={pal.get('bg', '')}, Accent={pal.get('accent', '')}, Ink={pal.get('ink', '')}."
+                ).strip()
             try:
                 png_bytes, _ = await generate_thumbnail_bytes(
                     visual_subject=reel.thumbnail_prompt or reel.title or clean_topic,
@@ -566,6 +605,7 @@ async def run_reel_pipeline(reel: ReelProject) -> None:
                     mood=reel.mood,
                     aspect_ratio="9:16",
                     include_text=True,
+                    brand_context=brand_ctx,
                 )
                 rdir = reel_dir_for(reel.id)
                 (rdir / "thumbnail.png").write_bytes(png_bytes)
@@ -595,8 +635,57 @@ async def run_reel_pipeline(reel: ReelProject) -> None:
                 )
             save_reel(reel)
 
+        async def _do_continuous_voice() -> None:
+            """Synthesize ALL scenes in ONE continuous human storytelling take for natural prosody & flow!"""
+            t_tts = time.perf_counter()
+            rdir = reel_dir_for(reel.id)
+            try:
+                slices = await synthesize_reel_continuous(
+                    scene_texts=[sc.narration for sc in reel.scenes],
+                    voice_id=reel.voice_id,
+                    language=reel.language,
+                    mood=reel.mood,
+                    speed_offset=reel.voice_speed_offset,
+                    energy_offset=reel.voice_energy_offset,
+                )
+                for sc, (wav_bytes, dur_s, timings) in zip(reel.scenes, slices):
+                    wav_file = rdir / f"scene_{sc.index}.wav"
+                    wav_file.write_bytes(wav_bytes)
+                    sc.audio_url = f"/media/{reel.id}/scene_{sc.index}.wav?t={uuid.uuid4().hex[:6]}"
+                    sc.duration_s = dur_s
+                    sc.word_timings = timings
+                reel.total_duration_s = round(sum(s.duration_s for s in reel.scenes), 2)
+                fire_and_forget(
+                    record_span(
+                        stage="gradium_tts_continuous",
+                        duration_ms=int((time.perf_counter() - t_tts) * 1000),
+                        ok=True,
+                        reel_id=reel.id,
+                        detail=f"{reel.mood}:{reel.total_duration_s:.1f}s",
+                    )
+                )
+            except Exception:
+                # Graceful fallback to per-scene TTS if continuous synthesis fails
+                for sc in reel.scenes:
+                    wav_bytes, dur_s, timings = await synthesize_scene(
+                        text=sc.narration,
+                        voice_id=reel.voice_id,
+                        language=reel.language,
+                        voice_pace=sc.voice_pace,
+                        voice_energy=sc.voice_energy,
+                        mood=reel.mood,
+                        speed_offset=reel.voice_speed_offset,
+                        energy_offset=reel.voice_energy_offset,
+                    )
+                    (rdir / f"scene_{sc.index}.wav").write_bytes(wav_bytes)
+                    sc.audio_url = f"/media/{reel.id}/scene_{sc.index}.wav?t={uuid.uuid4().hex[:6]}"
+                    sc.duration_s = dur_s
+                    sc.word_timings = timings
+                reel.total_duration_s = round(sum(s.duration_s for s in reel.scenes), 2)
+
         await asyncio.gather(
-            *[_generate_single_scene_assets(reel, sc) for sc in reel.scenes],
+            *[_generate_single_scene_assets(reel, sc, skip_voice=True) for sc in reel.scenes],
+            _do_continuous_voice(),
             _do_thumbnail(),
         )
 
@@ -606,22 +695,40 @@ async def run_reel_pipeline(reel: ReelProject) -> None:
             raise RuntimeError(first_err)
 
         # Build ONE continuous seamless master audio track (voice + subtle bed + transition cues)
-        reel.progress_pct = 94
+        reel.progress_pct = 84
         reel.progress_message = "Mixing seamless studio audio & transition cues..."
         save_reel(reel)
         await build_master_audio(reel, reel_dir_for(reel.id))
         reel.master_audio_url = f"/media/{reel.id}/reel_audio.wav?t={uuid.uuid4().hex[:6]}"
 
+        # Default 2-Pass AI Director Review + Polish Iteration BEFORE final release!
+        reel.progress_pct = 90
+        reel.progress_message = "AI Director Pass 1/2: auditing visuals, voiceover soul & continuity..."
+        save_reel(reel)
+        await run_review_task(reel.id, allow_auto_heal=True, trigger_mp4=False)
+        refreshed = load_reel(reel.id)
+        if refreshed:
+            reel = refreshed
+
         reel.status = "ready"
         reel.progress_pct = 100
-        reel.progress_message = "Reel ready! Running fast AI visual QA & MP4 export..."
+        reel.progress_message = (
+            f"Reel polished ({reel.review.score:.1f}/10 after {reel.review.iterations} pass{'es' if reel.review.iterations != 1 else ''})! Exporting HD MP4..."
+            if reel.review and reel.review.status == "ready"
+            else "Reel ready! Exporting HD MP4..."
+        )
         save_reel(reel)
+        try:
+            from app.fab16.services import sync_brand_item_for_reel
+
+            sync_brand_item_for_reel(reel.id)
+        except Exception:
+            pass
         fire_and_forget(
             record_generation(reel, generation_ms=int((time.perf_counter() - t_pipe) * 1000))
         )
 
-        # Run fast multimodal AI review (~1.8s) + MP4 export non-blocking in parallel (0s added wait!)
-        asyncio.create_task(run_review_task(reel.id))
+        # Export final polished HD MP4 non-blocking
         asyncio.create_task(export_reel_mp4_task(reel.id))
 
     except Exception as exc:
@@ -629,12 +736,22 @@ async def run_reel_pipeline(reel: ReelProject) -> None:
         reel.error = str(exc)
         reel.progress_message = f"Error: {exc}"
         save_reel(reel)
+        try:
+            from app.fab16.services import sync_brand_item_for_reel
+
+            sync_brand_item_for_reel(reel.id)
+        except Exception:
+            pass
         fire_and_forget(
             record_generation(reel, generation_ms=int((time.perf_counter() - t_pipe) * 1000))
         )
 
 
-async def run_review_task(reel_id: str, allow_auto_heal: bool = True) -> ReelProject | None:
+async def run_review_task(
+    reel_id: str,
+    allow_auto_heal: bool = True,
+    trigger_mp4: bool = True,
+) -> ReelProject | None:
     reel = load_reel(reel_id)
     if not reel:
         return None
@@ -644,6 +761,8 @@ async def run_review_task(reel_id: str, allow_auto_heal: bool = True) -> ReelPro
     try:
         rdir = reel_dir_for(reel_id)
         res = await review_reel(reel, rdir)
+        res.iterations = 1
+        res.initial_score = res.score
         reel.review = res
         save_reel(reel)
         fire_and_forget(
@@ -652,62 +771,164 @@ async def run_review_task(reel_id: str, allow_auto_heal: bool = True) -> ReelPro
                 duration_ms=int((time.perf_counter() - t_rev) * 1000),
                 ok=True,
                 reel_id=reel.id,
-                detail=f"score={res.score}",
+                detail=f"pass1={res.score}",
             )
         )
-        fire_and_forget(record_generation(reel))
 
-        # Self-healing QA: if the vision reviewer caught a broken visual (`severity="fix"` with a better prompt),
-        # automatically regenerate that ONE weak scene cleanly in the background!
+        # Default Director Polish Iteration (Pass 2):
+        # Whenever Pass 1 score < 8.4 OR there are actionable visual/narration repairs, automatically
+        # upgrade up to 2 flagged scenes (both richer visuals AND more soulful human narration!) in parallel,
+        # rebuild master audio if narration changed, and run Pass 2 final verification!
         if allow_auto_heal:
-            fix_issue = next(
-                (
-                    iss
-                    for iss in res.issues
-                    if iss.severity == "fix"
-                    and iss.scene_index is not None
-                    and iss.suggested_espresso_prompt
-                    and 0 <= iss.scene_index < len(reel.scenes)
-                ),
-                None,
-            )
-            if fix_issue is not None and fix_issue.scene_index is not None:
-                sc = reel.scenes[fix_issue.scene_index]
-                sc.espresso_prompt = fix_issue.suggested_espresso_prompt.strip()
-                if sc.visual_type == "diagram":
-                    sc.visual_type = "drawing"
-                sc.espresso_labels = False
-                svg, photo_bytes, used_prompt = await generate_vector_asset(
-                    prompt=sc.espresso_prompt,
-                    visual_type=sc.visual_type,
-                    topic=reel.topic,
-                    labels=False,
-                    language=reel.language,
-                    photo=sc.espresso_photo,
+            actionable: list[tuple[int, Any]] = []
+            seen_scenes: set[int] = set()
+            # Prioritize severity="fix" first, then "warn", then "info" when score < 8.4
+            priority = {"fix": 0, "warn": 1, "info": 2}
+            sorted_issues = sorted(res.issues, key=lambda x: priority.get(x.severity, 3))
+            for iss in sorted_issues:
+                if iss.scene_index is None or not (0 <= iss.scene_index < len(reel.scenes)):
+                    continue
+                if iss.scene_index in seen_scenes:
+                    continue
+                has_visual_fix = bool(iss.suggested_espresso_prompt and iss.suggested_espresso_prompt.strip())
+                has_voice_fix = bool(iss.suggested_narration and iss.suggested_narration.strip())
+                should_apply = (
+                    iss.severity in ("fix", "warn")
+                    or (res.score < 8.4 and (has_visual_fix or has_voice_fix))
                 )
-                sc.espresso_prompt = used_prompt
-                (rdir / f"scene_{sc.index}.svg").write_text(svg, encoding="utf-8")
-                tag = uuid.uuid4().hex[:6]
-                sc.svg_url = f"/media/{reel.id}/scene_{sc.index}.svg?t={tag}"
-                if sc.visual_type == "map" or len(svg) > 120_000:
-                    png_file = rdir / f"scene_{sc.index}_raster.png"
-                    sc.map_markers = await asyncio.to_thread(rasterize_map_png_sync, svg, png_file, 1400)
-                    sc.raster_url = f"/media/{reel.id}/scene_{sc.index}_raster.png?t={tag}"
-                else:
-                    sc.raster_url = None
-                    sc.map_markers = []
-                if photo_bytes:
-                    (rdir / f"scene_{sc.index}_photo.png").write_bytes(photo_bytes)
-                    sc.photo_url = f"/media/{reel.id}/scene_{sc.index}_photo.png?t={tag}"
-                fix_issue.auto_applied = True
+                if should_apply and (has_visual_fix or has_voice_fix):
+                    actionable.append((iss.scene_index, iss))
+                    seen_scenes.add(iss.scene_index)
+                if len(actionable) >= 2:
+                    break
+
+            if actionable:
+                reel.progress_pct = max(reel.progress_pct, 94)
+                reel.progress_message = (
+                    f"AI Director Polish Pass (Iteration 2/2): upgrading {len(actionable)} scene"
+                    f"{'s' if len(actionable) != 1 else ''} from {res.score:.1f}/10..."
+                )
+                save_reel(reel)
+
+                audio_changed = False
+
+                async def _apply_scene_polish(scene_idx: int, iss: Any) -> bool:
+                    sc = reel.scenes[scene_idx]
+                    did_audio = False
+
+                    async def _fix_visual() -> None:
+                        if not (iss.suggested_espresso_prompt and iss.suggested_espresso_prompt.strip()):
+                            return
+                        sc.espresso_prompt = iss.suggested_espresso_prompt.strip()
+                        if iss.suggested_visual_type in ("drawing", "chart", "map", "diagram"):
+                            sc.visual_type = iss.suggested_visual_type
+                        elif sc.visual_type == "diagram":
+                            sc.visual_type = "drawing"
+                        sc.espresso_labels = False
+                        sc.espresso_photo = False
+                        svg, photo_bytes, used_prompt = await generate_vector_asset(
+                            prompt=sc.espresso_prompt,
+                            visual_type=sc.visual_type,
+                            topic=reel.topic,
+                            labels=False,
+                            language=reel.language,
+                            photo=False,
+                        )
+                        sc.espresso_prompt = used_prompt
+                        (rdir / f"scene_{sc.index}.svg").write_text(svg, encoding="utf-8")
+                        tag = uuid.uuid4().hex[:6]
+                        sc.svg_url = f"/media/{reel.id}/scene_{sc.index}.svg?t={tag}"
+                        if sc.visual_type == "map" or len(svg) > 120_000:
+                            png_file = rdir / f"scene_{sc.index}_raster.png"
+                            sc.map_markers = await asyncio.to_thread(
+                                rasterize_map_png_sync, svg, png_file, 1400, sc.visual_type != "map"
+                            )
+                            sc.raster_url = f"/media/{reel.id}/scene_{sc.index}_raster.png?t={tag}"
+                        else:
+                            sc.raster_url = None
+                            sc.map_markers = []
+                        if sc.visual_type != "drawing":
+                            sc.composition = "solo"
+                            sc.secondary_espresso_prompt = None
+                            sc.secondary_svg_url = None
+                        sc.photo_url = None
+                        _calibrate_scene_motion(sc, reel.mood)
+
+                    async def _fix_narration() -> bool:
+                        if not (iss.suggested_narration and iss.suggested_narration.strip()):
+                            return False
+                        new_line = iss.suggested_narration.strip()
+                        if new_line == sc.narration:
+                            return False
+                        sc.narration = new_line
+                        return True
+
+                    _, did_audio = await asyncio.gather(_fix_visual(), _fix_narration())
+                    iss.auto_applied = True
+                    return did_audio
+
+                polish_results = await asyncio.gather(
+                    *[_apply_scene_polish(sidx, iss) for sidx, iss in actionable],
+                    return_exceptions=True,
+                )
+                audio_changed = any(r is True for r in polish_results)
+
+                if audio_changed:
+                    # Re-synthesize all beats in ONE continuous human storytelling take so polished lines blend seamlessly!
+                    slices = await synthesize_reel_continuous(
+                        scene_texts=[sc.narration for sc in reel.scenes],
+                        voice_id=reel.voice_id,
+                        language=reel.language,
+                        mood=reel.mood,
+                        speed_offset=reel.voice_speed_offset,
+                        energy_offset=reel.voice_energy_offset,
+                    )
+                    for sc, (wav_bytes, dur_s, timings) in zip(reel.scenes, slices):
+                        (rdir / f"scene_{sc.index}.wav").write_bytes(wav_bytes)
+                        sc.audio_url = f"/media/{reel.id}/scene_{sc.index}.wav?t={uuid.uuid4().hex[:6]}"
+                        sc.duration_s = dur_s
+                        sc.word_timings = timings
+                    reel.total_duration_s = round(sum(s.duration_s for s in reel.scenes), 2)
+                    await build_master_audio(reel, rdir)
+                    reel.master_audio_url = f"/media/{reel.id}/reel_audio.wav?t={uuid.uuid4().hex[:6]}"
+
                 reel.mp4_status = "idle"
                 reel.mp4_url = None
                 save_reel(reel)
-                # Re-score cleanly & trigger updated MP4
+
+                # Pass 2 final Director Verification!
+                t_rev2 = time.perf_counter()
                 res2 = await review_reel(reel, rdir)
+                res2.iterations = 2
+                res2.initial_score = res.score
+                # Carry forward a concise record of Pass 1 auto-applied fixes so the user sees what improved!
+                applied_from_p1 = [
+                    ReviewIssue(
+                        scene_index=iss.scene_index,
+                        severity="info",
+                        issue=f"Pass 1 upgraded: {iss.issue}",
+                        suggestion=iss.suggestion,
+                        auto_applied=True,
+                    )
+                    for _, iss in actionable
+                    if iss.auto_applied
+                ]
+                res2.issues = [*applied_from_p1, *res2.issues[:3]]
                 reel.review = res2
                 save_reel(reel)
-                asyncio.create_task(export_reel_mp4_task(reel.id))
+                fire_and_forget(
+                    record_span(
+                        stage="vision_review_pass2",
+                        duration_ms=int((time.perf_counter() - t_rev2) * 1000),
+                        ok=True,
+                        reel_id=reel.id,
+                        detail=f"{res.score}->{res2.score}",
+                    )
+                )
+                if trigger_mp4:
+                    asyncio.create_task(export_reel_mp4_task(reel.id))
+
+        fire_and_forget(record_generation(reel))
     except Exception as exc:
         reel.review = ReelReview(status="error", verdict=str(exc)[:180])
         save_reel(reel)
@@ -763,6 +984,7 @@ def create_reel(req: CreateReelRequest) -> ReelProject:
     rid = uuid.uuid4().hex[:10]
     initial_mode = "explainer" if req.mode == "auto" else req.mode
     initial_theme = "vox" if req.theme == "auto" else req.theme
+    initial_visual_format = "full_bleed" if req.visual_format == "auto" else req.visual_format
     initial_mood = "curious" if req.mood == "auto" else req.mood
     mood_cfg = MOOD_PRESETS.get(initial_mood, MOOD_PRESETS["curious"])
     voice_is_auto = (not req.voice_id) or (req.voice_id.strip().lower() == "auto")
@@ -772,8 +994,10 @@ def create_reel(req: CreateReelRequest) -> ReelProject:
         topic=req.topic.strip(),
         mode=initial_mode,  # type: ignore[arg-type]
         theme=initial_theme,  # type: ignore[arg-type]
+        visual_format=initial_visual_format,  # type: ignore[arg-type]
         requested_mode=req.mode,
         requested_theme=req.theme,
+        requested_visual_format=req.visual_format,
         requested_mood=req.mood,
         requested_voice_auto=voice_is_auto,
         mood=initial_mood,  # type: ignore[arg-type]
@@ -787,9 +1011,51 @@ def create_reel(req: CreateReelRequest) -> ReelProject:
         music_track=req.music_track,
         generate_thumbnail=req.generate_thumbnail,
         thumbnail_prompt=(req.thumbnail_prompt.strip() if req.thumbnail_prompt else None),
+        brand_id=req.brand_id,
+        brand_name=req.brand_name,
+        brand_logo_url=req.brand_logo_url,
+        brand_tagline=req.brand_tagline,
+        brand_palette=req.brand_palette,
+        outro_enabled=req.outro_enabled,
+        outro_cta=(req.outro_cta or "").strip(),
     )
     save_reel(reel)
     asyncio.create_task(run_reel_pipeline(reel))
+    return reel
+
+
+def toggle_reel_outro(reel_id: str, req: UpdateReelOutroRequest) -> ReelProject:
+    """Turn the Brand Promo Outro cut ON or OFF after generation (instant live player update + MP4 invalidation)."""
+    reel = load_reel(reel_id)
+    if not reel:
+        raise KeyError("Reel not found")
+    changed = reel.outro_enabled != req.outro_enabled
+    reel.outro_enabled = req.outro_enabled
+    if req.outro_cta is not None and req.outro_cta.strip() != (reel.outro_cta or "").strip():
+        reel.outro_cta = req.outro_cta.strip()
+        changed = True
+    if req.outro_duration_s is not None and abs(req.outro_duration_s - reel.outro_duration_s) > 0.05:
+        reel.outro_duration_s = req.outro_duration_s
+        changed = True
+    if changed:
+        reel.mp4_status = "idle"
+        reel.mp4_url = None
+        reel.mp4_error = None
+    save_reel(reel)
+    return reel
+
+
+def update_reel_visual_format(reel_id: str, req: UpdateReelFormatRequest) -> ReelProject:
+    """Switch a reel's visual layout format (full_bleed, split_poster, kinetic_type, spotlight_stage, editorial_card)."""
+    reel = load_reel(reel_id)
+    if not reel:
+        raise KeyError("Reel not found")
+    if reel.visual_format != req.visual_format:
+        reel.visual_format = req.visual_format
+        reel.mp4_status = "idle"
+        reel.mp4_url = None
+        reel.mp4_error = None
+    save_reel(reel)
     return reel
 
 
@@ -1023,7 +1289,9 @@ async def ai_edit_reel(reel_id: str, req: AiEditRequest) -> tuple[ReelProject, s
 
                 if sc.visual_type == "map" or len(svg) > 120_000:
                     png_file = rdir / f"scene_{sc.index}_raster.png"
-                    markers = await asyncio.to_thread(rasterize_map_png_sync, svg, png_file, 1400)
+                    markers = await asyncio.to_thread(
+                        rasterize_map_png_sync, svg, png_file, 1400, sc.visual_type != "map"
+                    )
                     sc.raster_url = f"/media/{reel.id}/scene_{sc.index}_raster.png?t={tag}"
                     sc.map_markers = markers
                 else:

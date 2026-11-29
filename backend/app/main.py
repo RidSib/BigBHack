@@ -11,21 +11,47 @@ from pydantic import BaseModel
 
 from app.config import DATA_DIR, MUSIC_DIR, settings
 from app.models import (
+    AddCarouselSlideRequest,
+    AiEditCarouselRequest,
     AiEditRequest,
+    CreateCarouselRequest,
     CreateReelRequest,
     DesignVoiceRequest,
     GenerateThumbnailRequest,
     MOOD_PRESETS,
+    PreviewVoiceRequest,
     PromoteVoiceRequest,
     PublishedPostRecord,
+    RegenerateCarouselSlideRequest,
     RegenerateSceneRequest,
     RevoiceReelRequest,
     THEME_PRESETS,
+    UpdateCarouselOutroRequest,
+    UpdateCarouselRequest,
     UpdateMusicRequest,
+    UpdateReelFormatRequest,
+    UpdateReelOutroRequest,
     ZernioConnectRequest,
     ZernioCreatePostRequest,
     ZernioPublishBrandItemRequest,
+    ZernioPublishCarouselRequest,
     ZernioPublishReelRequest,
+)
+from app.services.carousel_svc import (
+    add_carousel_slide,
+    ai_edit_carousel,
+    carousel_file_for,
+    create_carousel,
+    delete_carousel,
+    delete_carousel_slide,
+    export_carousel_mp4,
+    export_carousel_pdf,
+    list_carousels,
+    load_carousel,
+    regenerate_carousel_slide,
+    save_carousel,
+    toggle_carousel_outro,
+    update_carousel,
 )
 from app.services.clickhouse_svc import (
     fire_and_forget,
@@ -37,6 +63,7 @@ from app.services.gradium_svc import (
     clone_voice_from_b64,
     design_custom_voice,
     list_voices,
+    preview_voice,
     promote_designed_voice,
 )
 from app.services.music_svc import list_music_tracks, music_path_for
@@ -52,7 +79,9 @@ from app.services.pipeline import (
     run_review_task,
     save_reel,
     subscribe,
+    toggle_reel_outro,
     unsubscribe,
+    update_reel_visual_format,
 )
 from app.services.thumbnail_svc import (
     THUMBNAIL_BEST_PRACTICES,
@@ -225,6 +254,19 @@ async def post_clone_voice(req: CloneVoicePayload):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.post("/api/voices/preview")
+async def post_preview_voice(req: PreviewVoiceRequest):
+    try:
+        return await preview_voice(
+            voice_id=req.voice_id,
+            text=req.text,
+            mood=req.mood,
+            language=req.language,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.get("/api/reels")
 async def get_reels(limit: int = 20):
     return {"reels": [r.model_dump() for r in list_reels(limit=limit)]}
@@ -286,6 +328,28 @@ async def patch_reel_music(reel_id: str, req: UpdateMusicRequest):
         reel.mp4_url = None
     save_reel(reel)
     return reel.model_dump()
+
+
+@app.patch("/api/reels/{reel_id}/outro")
+async def patch_reel_outro(reel_id: str, req: UpdateReelOutroRequest):
+    try:
+        updated = toggle_reel_outro(reel_id, req)
+        return updated.model_dump()
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Reel not found")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.patch("/api/reels/{reel_id}/format")
+async def patch_reel_format(reel_id: str, req: UpdateReelFormatRequest):
+    try:
+        updated = update_reel_visual_format(reel_id, req)
+        return updated.model_dump()
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Reel not found")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/reels/{reel_id}/export")
@@ -619,6 +683,23 @@ async def api_publish_brand_schedule_item(
                 if mp4_path.exists():
                     uploaded = await upload_zernio_media(mp4_path, content_type="video/mp4")
                     media_items.append({"type": "video", "url": uploaded["url"]})
+        elif getattr(draft, "carousel_id", None):
+            carousel = load_carousel(draft.carousel_id)
+            if carousel:
+                if req.carousel_delivery_format == "music_reel":
+                    mp4_path = carousel_file_for(carousel.id, "slideshow.mp4")
+                    if not mp4_path or carousel.mp4_status != "ready":
+                        carousel = await export_carousel_mp4(carousel.id)
+                        mp4_path = carousel_file_for(carousel.id, "slideshow.mp4")
+                    if mp4_path and mp4_path.exists():
+                        uploaded = await upload_zernio_media(mp4_path, content_type="video/mp4")
+                        media_items.append({"type": "video", "url": uploaded["url"]})
+                else:
+                    for sl in carousel.slides:
+                        sl_path = carousel_file_for(carousel.id, f"slide_{sl.id}.jpg")
+                        if sl_path and sl_path.exists():
+                            uploaded = await upload_zernio_media(sl_path, content_type="image/jpeg")
+                            media_items.append({"type": "image", "url": uploaded["url"]})
 
         default_text = (
             "\n\n".join(draft.thread_posts)
@@ -659,6 +740,242 @@ async def api_publish_brand_schedule_item(
         }
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ---------------------------------------------------------------------------
+# Instagram Carousels (Nano Banana 2.1 + Background Music + Slideshow MP4)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/carousels")
+async def api_list_carousels(brand_id: str | None = None, limit: int = 40):
+    return {"carousels": [c.model_dump() for c in list_carousels(brand_id=brand_id, limit=limit)]}
+
+
+@app.post("/api/carousels")
+async def api_create_carousel(req: CreateCarouselRequest):
+    try:
+        c = create_carousel(req)
+        return c.model_dump()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/carousels/{carousel_id}")
+async def api_get_carousel(carousel_id: str):
+    c = load_carousel(carousel_id)
+    if not c:
+        raise HTTPException(status_code=404, detail="Carousel not found")
+    return c.model_dump()
+
+
+@app.patch("/api/carousels/{carousel_id}")
+async def api_update_carousel(carousel_id: str, req: UpdateCarouselRequest):
+    try:
+        updated = await update_carousel(carousel_id, req)
+        return updated.model_dump()
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Carousel not found")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.patch("/api/carousels/{carousel_id}/outro")
+async def api_toggle_carousel_outro(carousel_id: str, req: UpdateCarouselOutroRequest):
+    try:
+        updated = await toggle_carousel_outro(carousel_id, req)
+        return updated.model_dump()
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Carousel not found")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/carousels/{carousel_id}")
+async def api_delete_carousel(carousel_id: str):
+    if not delete_carousel(carousel_id):
+        raise HTTPException(status_code=404, detail="Carousel not found")
+    return {"deleted": True, "id": carousel_id}
+
+
+@app.post("/api/carousels/{carousel_id}/slides")
+async def api_add_carousel_slide(carousel_id: str, req: AddCarouselSlideRequest):
+    try:
+        updated = await add_carousel_slide(carousel_id, req)
+        return updated.model_dump()
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Carousel not found")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/carousels/{carousel_id}/slides/{slide_id}")
+async def api_delete_carousel_slide(carousel_id: str, slide_id: str):
+    try:
+        updated = await delete_carousel_slide(carousel_id, slide_id)
+        return updated.model_dump()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/carousels/{carousel_id}/slides/{slide_id}/regenerate")
+async def api_regenerate_carousel_slide(
+    carousel_id: str,
+    slide_id: str,
+    req: RegenerateCarouselSlideRequest,
+):
+    try:
+        updated = await regenerate_carousel_slide(carousel_id, slide_id, req)
+        return updated.model_dump()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/carousels/{carousel_id}/ai-edit")
+async def api_ai_edit_carousel(carousel_id: str, req: AiEditCarouselRequest):
+    try:
+        return await ai_edit_carousel(carousel_id, req)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Carousel not found")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/carousels/{carousel_id}/export-mp4")
+async def api_export_carousel_mp4(carousel_id: str):
+    try:
+        updated = await export_carousel_mp4(carousel_id)
+        return updated.model_dump()
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Carousel not found")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/carousels/{carousel_id}/export-pdf")
+async def api_export_carousel_pdf(carousel_id: str):
+    try:
+        updated = await export_carousel_pdf(carousel_id)
+        return updated.model_dump()
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Carousel not found")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/carousels/{carousel_id}/publish")
+async def api_publish_carousel_to_zernio(carousel_id: str, req: ZernioPublishCarouselRequest):
+    carousel = load_carousel(carousel_id)
+    if not carousel:
+        raise HTTPException(status_code=404, detail="Carousel not found")
+
+    try:
+        media_items: list[dict] = []
+        if req.delivery_format == "music_reel":
+            mp4_path = carousel_file_for(carousel.id, "slideshow.mp4")
+            if not mp4_path or carousel.mp4_status != "ready":
+                carousel = await export_carousel_mp4(carousel.id)
+                mp4_path = carousel_file_for(carousel.id, "slideshow.mp4")
+            if not mp4_path or not mp4_path.exists():
+                raise RuntimeError("Music slideshow MP4 render did not produce slideshow.mp4")
+            uploaded = await upload_zernio_media(mp4_path, content_type="video/mp4")
+            media_items.append({"type": "video", "url": uploaded["url"]})
+        else:
+            for sl in carousel.slides:
+                sl_path = carousel_file_for(carousel.id, f"slide_{sl.id}.jpg")
+                if sl_path and sl_path.exists():
+                    uploaded = await upload_zernio_media(sl_path, content_type="image/jpeg")
+                    media_items.append({"type": "image", "url": uploaded["url"]})
+            if not media_items:
+                raise RuntimeError("No ready carousel slide images to publish")
+
+        hashtags = req.hashtags if req.hashtags is not None else carousel.hashtags
+        final_content = build_reel_caption(
+            caption=req.caption,
+            fallback_caption=carousel.caption or carousel.title or carousel.topic,
+            hashtags=hashtags,
+            music_enabled=bool(carousel.music_enabled),
+            music_track=carousel.music_track,
+            include_music_credit=req.include_music_credit,
+        )
+        targets = [
+            {
+                "platform": p.platform,
+                "accountId": p.account_id,
+                **({"customContent": p.custom_content} if p.custom_content else {}),
+            }
+            for p in req.platforms
+        ]
+        result = await create_social_post(
+            content=final_content,
+            title=(req.title or carousel.title or carousel.topic)[:100],
+            platforms=targets,
+            media_items=media_items,
+            publish_now=(req.mode == "publish_now"),
+            scheduled_for=req.scheduled_for if req.mode == "schedule" else None,
+            is_draft=(req.mode == "draft"),
+            timezone_name=req.timezone,
+            hashtags=[h.lstrip("#") for h in (hashtags or []) if h.strip()],
+            tags=[h.lstrip("#") for h in (hashtags or []) if h.strip()][:10],
+            metadata={
+                "source": "fab16_carousel",
+                "carousel_id": carousel.id,
+                "brand_id": carousel.brand_id,
+                "delivery_format": req.delivery_format,
+            },
+        )
+        post = result.get("post") or {}
+        platform_urls = {
+            p["platform"]: p["platform_post_url"]
+            for p in (post.get("platforms") or [])
+            if p.get("platform") and p.get("platform_post_url")
+        }
+        record = PublishedPostRecord(
+            zernio_post_id=str(post.get("id") or ""),
+            status=str(post.get("status") or req.mode),
+            mode=req.mode,
+            platforms=[p.platform for p in req.platforms],
+            scheduled_for=post.get("scheduled_for") or req.scheduled_for,
+            created_at=post.get("created_at") or zernio_now_iso(),
+            platform_urls=platform_urls,
+        )
+        carousel.published_posts = [record, *carousel.published_posts[:19]]
+        save_carousel(carousel)
+        return {
+            "message": result.get("message") or "Published carousel via Zernio",
+            "post": post,
+            "media_items": media_items,
+            "carousel": carousel.model_dump(),
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/media/carousels/{carousel_id}/{filename}")
+async def serve_carousel_media(carousel_id: str, filename: str, download: int = 0):
+    target = carousel_file_for(carousel_id, filename)
+    if not target:
+        raise HTTPException(status_code=404, detail="Carousel media not found")
+    ext = target.suffix.lower()
+    mt = (
+        "application/pdf"
+        if ext == ".pdf"
+        else "video/mp4"
+        if ext == ".mp4"
+        else "image/png"
+        if ext == ".png"
+        else "image/jpeg"
+    )
+    headers = {"Cache-Control": "no-cache"}
+    if download:
+        dl_name = f"linkedin-carousel-{carousel_id}.pdf" if ext == ".pdf" else target.name
+        headers["Content-Disposition"] = f'attachment; filename="{dl_name}"'
+    return FileResponse(target, media_type=mt, headers=headers)
 
 
 # Fab16 Brand Brain, LLM Wiki, Strategy & MCP Server (isolated package)

@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Inter, JetBrains_Mono, Oswald } from "next/font/google";
+import { ClerkProvider } from "@clerk/nextjs";
 import "./globals.css";
 
 const inter = Inter({
@@ -32,13 +33,29 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html
-      lang="en"
-      className={`${inter.variable} ${jetbrainsMono.variable} ${oswald.variable} dark h-full antialiased`}
+    <ClerkProvider
+      appearance={{
+        variables: {
+          colorPrimary: "#F5C518",
+          colorPrimaryForeground: "#090B10",
+          colorBackground: "#10131B",
+          colorForeground: "#F4F5F7",
+          colorMutedForeground: "#94A3B8",
+          colorNeutral: "#FFFFFF",
+          colorInput: "#080A0E",
+          colorInputForeground: "#FFFFFF",
+          borderRadius: "0.75rem",
+        },
+      }}
     >
-      <body className="min-h-full bg-[#0B0D11] text-zinc-100 font-sans selection:bg-amber-400 selection:text-zinc-950 overflow-x-hidden">
-        {children}
-      </body>
-    </html>
+      <html
+        lang="en"
+        className={`${inter.variable} ${jetbrainsMono.variable} ${oswald.variable} dark h-full antialiased`}
+      >
+        <body className="min-h-full bg-[#080A0E] text-zinc-100 font-sans selection:bg-amber-400 selection:text-zinc-950 overflow-x-hidden">
+          {children}
+        </body>
+      </html>
+    </ClerkProvider>
   );
 }

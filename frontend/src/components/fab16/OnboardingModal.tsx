@@ -55,7 +55,7 @@ export default function OnboardingModal({
         const defaults: Record<string, string | string[]> = {};
         for (const q of res.questions || []) {
           if (q.kind === "channels") {
-            defaults[q.id] = ["vectorreel", "x_thread", "linkedin", "reddit"];
+            defaults[q.id] = ["vectorreel", "ig_carousel", "x_thread", "linkedin", "reddit"];
           }
         }
         setAnswers(defaults);
@@ -91,6 +91,7 @@ export default function OnboardingModal({
       const rawChans = chanQ ? chosenAnswers[chanQ.id] : undefined;
       const validSet = new Set<ContentChannel>([
         "vectorreel",
+        "ig_carousel",
         "x_thread",
         "linkedin",
         "reddit",
@@ -99,7 +100,7 @@ export default function OnboardingModal({
       const selectedChannels: ContentChannel[] =
         Array.isArray(rawChans) && rawChans.length > 0
           ? (rawChans.filter((c) => validSet.has(c as ContentChannel)) as ContentChannel[])
-          : ["vectorreel", "x_thread", "linkedin", "reddit", "article"];
+          : ["vectorreel", "ig_carousel", "x_thread", "linkedin", "reddit", "article"];
 
       const created = await createBrandApi({
         name: chosenName.trim() || intake?.inferred_name || undefined,

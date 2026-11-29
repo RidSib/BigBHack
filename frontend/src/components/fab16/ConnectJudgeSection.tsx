@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
@@ -9,21 +9,28 @@ import {
   Copy,
   Cpu,
   Download,
+  KeyRound,
   Loader2,
   Play,
+  Plus,
   ShieldCheck,
   Sparkles,
   Terminal,
+  Trash2,
 } from "lucide-react";
 import {
   BrandBrain,
   BrandFitVerdict,
   ContentChannel,
   FAB16_API_BASE,
+  McpApiKeyRecord,
   callMcpRpc,
   createLearningPatchApi,
+  createMcpKeyApi,
   fetchBrandExportText,
+  fetchMcpKeysApi,
   judgeBrandFitApi,
+  revokeMcpKeyApi,
 } from "../../lib/fab16Api";
 
 interface ConnectJudgeSectionProps {
@@ -88,12 +95,44 @@ export default function ConnectJudgeSection({
   );
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  // Scoped MCP API Keys state
+  const [mcpKeys, setMcpKeys] = useState<McpApiKeyRecord[]>([]);
+  const [newKeyName, setNewKeyName] = useState("");
+  const [creatingKey, setCreatingKey] = useState(false);
+  const [newlyMintedKey, setNewlyMintedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    fetchMcpKeysApi()
+      .then((rows) => setMcpKeys(rows))
+      .catch(() => {});
+  }, []);
+
+  const handleCreateMcpKey = async () => {
+    setCreatingKey(true);
+    try {
+      const res = await createMcpKeyApi(newKeyName.trim() || "Cursor / Claude MCP");
+      setNewlyMintedKey(res.key);
+      setMcpKeys((prev) => [res.record, ...prev]);
+      setNewKeyName("");
+    } finally {
+      setCreatingKey(false);
+    }
+  };
+
+  const handleRevokeMcpKey = async (keyId: string) => {
+    await revokeMcpKeyApi(keyId);
+    setMcpKeys((prev) => prev.filter((k) => k.id !== keyId));
+  };
+
   const mcpConfigSnippet = JSON.stringify(
     {
       mcpServers: {
         fab16: {
           url: `${FAB16_API_BASE}/mcp`,
           transport: "streamable-http",
+          headers: {
+            Authorization: `Bearer ${newlyMintedKey || "<YOUR_FAB16_MCP_KEY>"}`,
+          },
         },
       },
     },
@@ -195,7 +234,8 @@ export default function ConnectJudgeSection({
             <option value="linkedin" className="bg-zinc-900">LinkedIn</option>
             <option value="x_thread" className="bg-zinc-900">X Thread</option>
             <option value="reddit" className="bg-zinc-900">Reddit</option>
-            <option value="vectorreel" className="bg-zinc-900">VectorReel Script</option>
+            <option value="vectorreel" className="bg-zinc-900">Reels &amp; Shorts Script</option>
+            <option value="ig_carousel" className="bg-zinc-900">IG Carousel</option>
             <option value="article" className="bg-zinc-900">Article</option>
           </select>
 
@@ -392,6 +432,92 @@ export default function ConnectJudgeSection({
           <pre className="rounded-xl bg-black/50 border border-white/[0.07] p-3 text-[11px] font-mono text-zinc-300 overflow-x-auto">
             {mcpConfigSnippet}
           </pre>
+
+          {/* Scoped MCP API Keys */}
+          <div className="space-y-2.5 pt-2 border-t border-white/[0.07]">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[10px] font-mono uppercase text-zinc-400">
+                <KeyRound className="w-3.5 h-3.5 text-amber-400" />
+                Scoped MCP API Keys ({mcpKeys.length})
+              </div>
+              <span className="text-[10px] text-zinc-500">
+                Works with Claude, Cursor, Windsurf &amp; remote agents
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={newKeyName}
+                onChange={(e) => setNewKeyName(e.target.value)}
+                placeholder="Key label (e.g. Claude Desktop, CI Bot)"
+                className="flex-1 h-8 rounded-xl bg-black/50 border border-white/[0.1] px-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={creatingKey}
+                onClick={handleCreateMcpKey}
+                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-zinc-950 font-bold text-xs cursor-pointer disabled:opacity-50"
+              >
+                {creatingKey ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Plus className="w-3 h-3" />
+                )}
+                New Key
+              </button>
+            </div>
+
+            {newlyMintedKey && (
+              <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-2.5 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[10px] font-mono uppercase text-emerald-300">
+                    Copy now — shown once (auto-filled in config above)
+                  </div>
+                  <div className="text-[11px] font-mono text-white truncate">
+                    {newlyMintedKey}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => copyText("newkey", newlyMintedKey)}
+                  className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-400 text-zinc-950 text-[11px] font-bold cursor-pointer"
+                >
+                  {copiedKey === "newkey" ? (
+                    <Check className="w-3 h-3" />
+                  ) : (
+                    <Copy className="w-3 h-3" />
+                  )}
+                  Copy
+                </button>
+              </div>
+            )}
+
+            {mcpKeys.length > 0 && (
+              <div className="space-y-1.5 max-h-32 overflow-y-auto">
+                {mcpKeys.map((k) => (
+                  <div
+                    key={k.id}
+                    className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-black/40 border border-white/[0.06] text-[11px]"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-medium text-zinc-200 truncate">{k.name}</span>
+                      <span className="font-mono text-zinc-500 text-[10px]">{k.prefix}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleRevokeMcpKey(k.id)}
+                      className="inline-flex items-center gap-1 text-[10px] text-zinc-400 hover:text-rose-400 transition cursor-pointer shrink-0"
+                      title="Revoke API key"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Revoke
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
 
           {/* Interactive MCP Tool Runner */}
           <div className="space-y-2.5 pt-2 border-t border-white/[0.07]">

@@ -6,6 +6,8 @@ from pydantic import BaseModel, Field
 
 ThemeId = Literal["vox", "kurzgesagt", "swiss", "startup"]
 ThemeChoice = Literal["auto", "vox", "kurzgesagt", "swiss", "startup"]
+VideoFormat = Literal["full_bleed", "split_poster", "kinetic_type", "spotlight_stage", "editorial_card"]
+VideoFormatChoice = Literal["auto", "full_bleed", "split_poster", "kinetic_type", "spotlight_stage", "editorial_card"]
 ModeId = Literal["explainer", "launch", "roast", "news"]
 ModeChoice = Literal["auto", "explainer", "launch", "roast", "news"]
 MoodId = Literal["curious", "cinematic", "witty", "conversational", "bold"]
@@ -45,68 +47,72 @@ MOOD_PRESETS: dict[str, dict] = {
         "name": "Curious",
         "tagline": "Inquisitive Vox-style wonder with natural rise-and-fall",
         "default_voice_id": "2fVrabArxRdGtVgb",  # Marshall — unforced natural expressiveness
-        "pace_bias": -0.35,
-        "energy_bias": 0.08,
-        "base_temp": 0.88,
-        "cfg_coef": 1.82,
+        "pace_bias": -0.15,
+        "energy_bias": 0.14,
+        "base_temp": 0.96,
+        "cfg_coef": 1.56,
         "script_guidance": (
-            "Write with genuine curiosity and natural conversational wonder — like a smart friend "
-            "revealing a hidden mechanism. Use rhythmic contrasts, brief rhetorical questions, and "
-            "crisp phrasing. Expressive and engaging, never shouty or melodramatic."
+            "Write like a sharp, genuinely fascinated human leaning across a table to share a secret — "
+            "NOT a narrator reading a textbook. Use contractions ('don't', 'here's', 'it's'), a short "
+            "2-4 word micro-beat before the reveal ('Think about that.', 'Wait. Look closer.'), "
+            "real rhetorical questions, and tactile everyday phrasing with warm curiosity."
         ),
     },
     "cinematic": {
         "name": "Cinematic",
         "tagline": "Deep, measured tension like a Netflix mini-doc",
         "default_voice_id": "POBHtemksfWQbng0",  # Garrett — smooth low-pitched magnetism
-        "pace_bias": 0.25,
-        "energy_bias": 0.04,
-        "base_temp": 0.90,
-        "cfg_coef": 1.78,
+        "pace_bias": 0.35,
+        "energy_bias": 0.10,
+        "base_temp": 0.96,
+        "cfg_coef": 1.54,
         "script_guidance": (
-            "Write with quiet authority, atmospheric weight, and dramatic tension — like Johnny Harris "
-            "or a prestige documentary. Use deliberate short sentences and occasional em-dashes for "
-            "meaningful pauses. Let the stakes breathe without overacting."
+            "Write with quiet human gravity, tactile imagery, and dramatic pauses — like Johnny Harris "
+            "or a prestige mini-doc. Alternate a crisp 3-word beat with a vivid, breath-filled follow-up. "
+            "Feel the stakes in your chest; never read like a dry encyclopedia."
         ),
     },
     "witty": {
         "name": "Dry Wit",
         "tagline": "Clever, understated irony with crisp timing",
         "default_voice_id": "m7fJRmVaJjG2TL1c",  # Thomas — actor's versatility, British charm
-        "pace_bias": -0.65,
-        "energy_bias": 0.14,
-        "base_temp": 0.96,
-        "cfg_coef": 1.72,
+        "pace_bias": -0.35,
+        "energy_bias": 0.18,
+        "base_temp": 1.02,
+        "cfg_coef": 1.48,
         "script_guidance": (
-            "Write with sharp, dry wit and playful irony — like Fireship meets Tom Scott. "
-            "Deliver absurd facts with a raised-eyebrow deadpan charm and tight punchlines. "
-            "Clever and characterful, never loud or cartoonish."
+            "Write with razor-sharp dry wit, raised-eyebrow charm, and comedic timing — like Fireship "
+            "meets Tom Scott. Use contractions, playful turns ('Turns out...', 'Spoiler:'), and deadpan "
+            "punchlines that sound genuinely spoken by a clever human, never corporate or loud."
         ),
     },
     "conversational": {
         "name": "Podcast",
         "tagline": "Warm, human storyteller chatting over coffee",
         "default_voice_id": "ShNU5dzYbQnT1B5z",  # Nolan — warm conversational research podcast
-        "pace_bias": -0.15,
-        "energy_bias": 0.10,
-        "base_temp": 0.92,
-        "cfg_coef": 1.76,
+        "pace_bias": -0.05,
+        "energy_bias": 0.16,
+        "base_temp": 0.99,
+        "cfg_coef": 1.50,
         "script_guidance": (
-            "Write like an engaging podcast host speaking directly to one listener — warm, natural, "
-            "human phrasing with contractions and organic emphasis. Feels completely unscripted and alive."
+            "Write like your favorite podcast host telling one friend an unforgettable story — warm, "
+            "unscripted, full of human rhythm, natural contractions, and honest emphasis. "
+            "Zero corporate buzzwords, zero press-release stiff phrasing."
         ),
     },
     "bold": {
         "name": "Bold",
-        "tagline": "Confident keynote energy with persuasive punch",
+        "tagline": "Confident keynote energy with real human conviction",
         "default_voice_id": "MZWrEHL2Fe_uc2Rv",  # James — resonant persuasive storyteller
-        "pace_bias": -0.75,
-        "energy_bias": 0.12,
-        "base_temp": 0.93,
-        "cfg_coef": 1.80,
+        "pace_bias": -0.25,
+        "energy_bias": 0.16,
+        "base_temp": 0.99,
+        "cfg_coef": 1.52,
         "script_guidance": (
-            "Write with crisp, confident momentum and clear conviction — like a great founder keynote "
-            "or breakout tech reveal. Punchy, decisive sentences with clean impact, never screaming."
+            "Write with real human conviction and punchy spoken cadence — like a passionate founder "
+            "breaking down why the status quo is broken. Use short, striking setups ('Here's the truth.', "
+            "'And it works.') paired with crisp concrete proof. NEVER sound like a stiff B2B brochure "
+            "or read stacked corporate nouns!"
         ),
     },
 }
@@ -136,12 +142,16 @@ class ReviewIssue(BaseModel):
     issue: str
     suggestion: str = ""
     suggested_espresso_prompt: str | None = None
+    suggested_visual_type: VisualType | None = None
+    suggested_narration: str | None = None
     auto_applied: bool = False
 
 
 class ReelReview(BaseModel):
     status: Literal["pending", "running", "ready", "error"] = "pending"
     score: float = 0.0
+    initial_score: float | None = None
+    iterations: int = 1
     verdict: str = ""
     visual_cohesion: str = ""
     pacing_note: str = ""
@@ -203,6 +213,16 @@ class ReelProject(BaseModel):
     topic: str
     mode: ModeId = "explainer"
     theme: ThemeId = "vox"
+    visual_format: VideoFormat = "kinetic_type"
+    requested_visual_format: VideoFormatChoice = "auto"
+    brand_id: str | None = None
+    brand_name: str | None = None
+    brand_logo_url: str | None = None
+    brand_tagline: str | None = None
+    brand_palette: dict[str, str] | None = None
+    outro_enabled: bool = False
+    outro_cta: str = ""
+    outro_duration_s: float = 2.6
     requested_mode: ModeChoice = "auto"
     requested_theme: ThemeChoice = "auto"
     requested_mood: MoodChoice = "auto"
@@ -263,6 +283,37 @@ class CreateReelRequest(BaseModel):
     music_track: str | None = None
     generate_thumbnail: bool = True
     thumbnail_prompt: str | None = None
+    visual_format: VideoFormatChoice = "auto"
+    brand_id: str | None = None
+    brand_name: str | None = None
+    brand_logo_url: str | None = None
+    brand_tagline: str | None = None
+    brand_palette: dict[str, str] | None = None
+    outro_enabled: bool = False
+    outro_cta: str | None = None
+
+
+class UpdateReelOutroRequest(BaseModel):
+    outro_enabled: bool
+    outro_cta: str | None = None
+    brand_name: str | None = None
+    brand_logo_url: str | None = None
+    brand_tagline: str | None = None
+
+
+class UpdateReelFormatRequest(BaseModel):
+    visual_format: VideoFormat
+
+
+class PreviewVoiceRequest(BaseModel):
+    voice_id: str = Field(..., min_length=2)
+    text: str = Field(
+        default="Stop scrolling. Here is the part almost nobody notices—until you look closer.",
+        min_length=2,
+        max_length=320,
+    )
+    mood: MoodId = "curious"
+    language: str = "en"
 
 
 class GenerateThumbnailRequest(BaseModel):
@@ -361,6 +412,159 @@ class ZernioPublishBrandItemRequest(BaseModel):
     scheduled_for: str | None = None
     timezone: str = "UTC"
     include_reel_video: bool = True
+    carousel_delivery_format: Literal["carousel", "music_reel"] = "carousel"
+    include_music_credit: bool = False
+
+
+CarouselFormat = Literal[
+    "auto",
+    "meme_remix",
+    "comic_strip",
+    "story_progression",
+    "editorial_cards",
+    "photo_essay",
+]
+CarouselAspect = Literal["4:5", "1:1", "9:16"]
+CarouselPlatform = Literal["instagram", "linkedin"]
+CarouselSlideRole = Literal["hook", "setup", "build", "twist", "punchline", "cta"]
+
+
+class CarouselSlide(BaseModel):
+    id: str
+    index: int
+    role: CarouselSlideRole = "build"
+    headline: str = ""
+    subtext: str = ""
+    image_prompt: str = ""
+    render_text_in_image: bool = True
+    meme_reference: str | None = None
+    image_url: str | None = None
+    image_status: Literal["pending", "generating", "ready", "error"] = "pending"
+    image_error: str | None = None
+    duration_s: float = 3.2
+    revision: int = 1
+
+
+class CarouselProject(BaseModel):
+    id: str
+    brand_id: str | None = None
+    schedule_item_id: str | None = None
+    platform: CarouselPlatform = "instagram"
+    created_at: str
+    updated_at: str
+    status: Literal["queued", "planning", "generating_images", "ready", "error"] = "queued"
+    progress_pct: int = 0
+    progress_message: str = "Queued..."
+    error: str | None = None
+    topic: str
+    title: str = ""
+    requested_format: CarouselFormat = "auto"
+    format: CarouselFormat = "story_progression"
+    format_rationale: str = ""
+    aspect_ratio: CarouselAspect = "4:5"
+    mood: MoodId = "curious"
+    visual_style_guide: str = ""
+    caption: str = ""
+    hashtags: list[str] = Field(default_factory=list)
+    music_enabled: bool = True
+    music_track: str | None = None
+    music_volume: float = 0.65
+    slides: list[CarouselSlide] = Field(default_factory=list)
+    mp4_url: str | None = None
+    mp4_status: Literal["idle", "rendering", "ready", "error"] = "idle"
+    mp4_error: str | None = None
+    pdf_url: str | None = None
+    pdf_status: Literal["idle", "rendering", "ready", "error"] = "idle"
+    pdf_error: str | None = None
+    outro_enabled: bool = False
+    outro_cta: str = ""
+    outro_slide_id: str | None = None
+    archived_outro_slide: CarouselSlide | None = None
+    published_posts: list[PublishedPostRecord] = Field(default_factory=list)
+
+
+class CreateCarouselRequest(BaseModel):
+    topic: str = Field(..., min_length=2, max_length=900)
+    brand_id: str | None = None
+    schedule_item_id: str | None = None
+    platform: CarouselPlatform = "instagram"
+    format: CarouselFormat = "auto"
+    aspect_ratio: CarouselAspect = "4:5"
+    slide_count: int = Field(default=5, ge=2, le=8)
+    mood: MoodChoice = "auto"
+    music_enabled: bool = True
+    music_track: str | None = None
+    outro_enabled: bool = False
+    outro_cta: str | None = None
+
+
+class UpdateCarouselOutroRequest(BaseModel):
+    outro_enabled: bool
+    outro_cta: str | None = None
+
+
+class UpdateCarouselSlidePatch(BaseModel):
+    id: str
+    role: CarouselSlideRole | None = None
+    headline: str | None = None
+    subtext: str | None = None
+    image_prompt: str | None = None
+    render_text_in_image: bool | None = None
+    meme_reference: str | None = None
+    duration_s: float | None = Field(default=None, ge=1.2, le=12.0)
+
+
+class UpdateCarouselRequest(BaseModel):
+    title: str | None = None
+    caption: str | None = None
+    hashtags: list[str] | None = None
+    format: CarouselFormat | None = None
+    aspect_ratio: CarouselAspect | None = None
+    mood: MoodId | None = None
+    visual_style_guide: str | None = None
+    music_enabled: bool | None = None
+    music_track: str | None = None
+    music_volume: float | None = Field(default=None, ge=0.0, le=1.0)
+    slide_order: list[str] | None = None
+    slides: list[UpdateCarouselSlidePatch] | None = None
+
+
+class RegenerateCarouselSlideRequest(BaseModel):
+    headline: str | None = None
+    subtext: str | None = None
+    image_prompt: str | None = None
+    render_text_in_image: bool | None = None
+    meme_reference: str | None = None
+    instruction: str | None = None
+    use_continuity_ref: bool = True
+
+
+class AddCarouselSlideRequest(BaseModel):
+    role: CarouselSlideRole = "build"
+    headline: str = ""
+    subtext: str = ""
+    image_prompt: str = Field(..., min_length=3, max_length=900)
+    render_text_in_image: bool = True
+    meme_reference: str | None = None
+    insert_at: int | None = None
+    duration_s: float = Field(default=3.2, ge=1.2, le=12.0)
+
+
+class AiEditCarouselRequest(BaseModel):
+    prompt: str = Field(..., min_length=2, max_length=1200)
+    selected_slide_index: int | None = None
+
+
+class ZernioPublishCarouselRequest(BaseModel):
+    platforms: list[ZernioPlatformTarget] = Field(default_factory=list)
+    caption: str | None = None
+    title: str | None = None
+    hashtags: list[str] | None = None
+    mode: Literal["publish_now", "schedule", "draft"] = "publish_now"
+    scheduled_for: str | None = None
+    timezone: str = "UTC"
+    delivery_format: Literal["carousel", "music_reel"] = "carousel"
+    include_music_credit: bool = False
 
 
 THEME_PRESETS: dict[str, dict[str, str]] = {
